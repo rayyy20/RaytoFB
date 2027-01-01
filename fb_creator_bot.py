@@ -44,7 +44,6 @@ import json
 import logging
 import os
 import random
-import re
 import socket
 import string
 import subprocess
@@ -98,7 +97,7 @@ class Config:
             self.headless = True
         elif env in ("no", "false", "0"):
             self.headless = False
-        else:  # auto — headless if no display
+        else:
             has_display = bool(os.environ.get("DISPLAY")
                                or os.environ.get("WAYLAND_DISPLAY"))
             self.headless = not has_display
@@ -174,8 +173,11 @@ def gen_identity() -> dict[str, Any]:
 
 
 # ==========================================================================
-# Temp email via mail.tm
+# Temp email: mail.tm → mail.gw → 1secmail
 # ==========================================================================
+
+MAILTM_BASES = ("https://api.mail.tm", "https://api.mail.gw")
+
 
 def _http_json(url: str, *, method: str = "GET",
                data: dict | None = None,
@@ -196,15 +198,33 @@ def _http_json(url: str, *, method: str = "GET",
         return json.loads(resp.read())
 
 
-def mailtm_create_account() -> dict[str, str] | None:
-    """Create a mail.tm inbox. Returns dict with address/password/token or None."""
+def _pick_mail_domain(domains: Any) -> str | None:
+    """Extract one domain from {hydra:member: [...]}, {domains: [...]},
+    or a plain list of strings/dicts."""
+    if isinstance(domains, dict):
+        items = (domains.get("hydra:member")
+                 or domains.get("domains")
+                 or domains.get("data")
+                 or [])
+    elif isinstance(domains, list):
+        items = domains
+    else:
+        items = []
+    if not items:
+        return None
+    first = items[0]
+    if isinstance(first, dict):
+        return first.get("domain") or first.get("name")
+    return str(first) or None
+
+
+def _mailtm_create_on(base: str) -> dict[str, str] | None:
     try:
-        domains = _http_json("https://api.mail.tm/domains")
-        items = domains.get("hydra:member") or []
-        if not items:
-            log.warning("mail.tm: no domains available")
+        domains = _http_json(f"{base}/domains")
+        domain = _pick_mail_domain(domains)
+        if not domain:
+            log.warning(f"{base}: no domains available")
             return None
-        domain = items[0]["domain"]
 
         username = "".join(random.choices(
             string.ascii_lowercase + string.digits, k=10))
@@ -212,27 +232,68 @@ def mailtm_create_account() -> dict[str, str] | None:
         password = _gen_password()
 
         _http_json(
-            "https://api.mail.tm/accounts",
+            f"{base}/accounts",
             method="POST",
             data={"address": address, "password": password},
         )
-
         tok = _http_json(
-            "https://api.mail.tm/token",
+            f"{base}/token",
             method="POST",
             data={"address": address, "password": password},
         )
+        token = tok.get("token", "") if isinstance(tok, dict) else ""
         return {
             "address": address,
             "password": password,
-            "token": tok.get("token", ""),
+            "token": token,
+            "provider": base,
         }
     except urllib.error.HTTPError as exc:
-        log.warning(f"mail.tm HTTP error: {exc.code} {exc.reason}")
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:200]
+        except Exception:
+            pass
+        log.warning(f"{base} HTTP {exc.code}: {body}")
         return None
     except Exception as exc:
-        log.warning(f"mail.tm failed: {exc}")
+        log.warning(f"{base} failed: {type(exc).__name__}: {exc}")
         return None
+
+
+def _1secmail_create() -> dict[str, str] | None:
+    try:
+        url = ("https://www.1secmail.com/api/v1/"
+               "?action=genRandomMailbox&count=1")
+        resp = _http_json(url)
+        if isinstance(resp, list) and resp:
+            address = str(resp[0])
+        elif isinstance(resp, dict) and resp.get("address"):
+            address = str(resp["address"])
+        else:
+            log.warning(f"1secmail: unexpected {str(resp)[:120]}")
+            return None
+        login, _, domain = address.partition("@")
+        return {
+            "address": address,
+            "password": "",
+            "token": "",
+            "login": login,
+            "domain": domain,
+            "provider": "1secmail",
+        }
+    except Exception as exc:
+        log.warning(f"1secmail failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def mailtm_create_account() -> dict[str, str] | None:
+    """Try mail.tm, mail.gw, then 1secmail."""
+    for base in MAILTM_BASES:
+        info = _mailtm_create_on(base)
+        if info:
+            return info
+    return _1secmail_create()
 
 
 # ==========================================================================
@@ -246,7 +307,7 @@ def build_firefox(config: Config) -> webdriver.Firefox:
     if config.headless:
         opts.add_argument("-headless")
 
-    # Tor SOCKS5 — set via prefs (works without the deprecated Proxy class)
+    # Tor SOCKS5 — set via prefs
     opts.set_preference("network.proxy.type", 1)
     opts.set_preference("network.proxy.socks", "127.0.0.1")
     opts.set_preference("network.proxy.socks_port", config.tor_port)
@@ -327,6 +388,7 @@ def create_account(config: Config) -> dict[str, Any]:
     result: dict[str, Any] = {
         "email": email_info["address"],
         "email_password": email_info["password"],
+        "email_provider": email_info.get("provider", "?"),
         "fb_password": identity["password"],
         "first_name": identity["first_name"],
         "last_name": identity["last_name"],
@@ -455,6 +517,35 @@ async def _update_status(job: Job, force: bool = False) -> None:
         pass
 
 
+def _format_result_line(r: dict) -> str:
+    st = r.get("status", "?")
+    email = esc(r.get("email", "?"))
+    pw = str(r.get("fb_password", "?"))[:10]
+    epw = str(r.get("email_password", "") or "")
+    provider = esc(r.get("email_provider", "?"))
+
+    if st == "created":
+        line = f"  ✅ <code>{email}</code> / fb pw <code>{esc(pw)}...</code>"
+        if epw:
+            line += (f"\n     inbox pw <code>{esc(epw[:10])}...</code>"
+                     f" ({provider})")
+        else:
+            line += f"\n     inbox: <code>{provider}</code> (email only)"
+        return line
+    if st == "pending":
+        reason = esc(r.get("reason", "?"))
+        line = (f"  ⏳ <code>{email}</code> / fb pw "
+                f"<code>{esc(pw)}...</code> ({reason})")
+        if epw:
+            line += (f"\n     inbox pw <code>{esc(epw[:10])}...</code>"
+                     f" ({provider})")
+        else:
+            line += f"\n     inbox: <code>{provider}</code> (email only)"
+        return line
+    reason = esc(r.get("reason", "unknown"))
+    return f"  ❌ {reason}"
+
+
 async def _final_report(job: Job) -> None:
     if job.status_message is None:
         return
@@ -470,18 +561,7 @@ async def _final_report(job: Job) -> None:
         lines.append("")
         lines.append("<b>samples (first 5):</b>")
         for r in job.results[:5]:
-            st = r.get("status", "?")
-            email = esc(r.get("email", "?"))
-            pw = esc(str(r.get("fb_password", "?"))[:10])
-            if st == "created":
-                lines.append(f"  ✅ <code>{email}</code> / pw <code>{pw}...</code>")
-            elif st == "pending":
-                reason = esc(r.get("reason", "?"))
-                lines.append(f"  ⏳ <code>{email}</code> / pw "
-                             f"<code>{pw}...</code> ({reason})")
-            else:
-                reason = esc(r.get("reason", "unknown"))
-                lines.append(f"  ❌ {reason}")
+            lines.append(_format_result_line(r))
     try:
         await job.status_message.edit_text("\n".join(lines),
                                             parse_mode=ParseMode.HTML)
@@ -612,6 +692,11 @@ HELP = (
     "  – or Tor Browser (uses 9150): <code>/settor 9150</code>\n"
     "• Firefox installed — Selenium Manager auto-fetches geckodriver\n"
     "• curl (for <code>/testtor</code>)\n"
+    "\n"
+    "<b>Email providers tried in order:</b>\n"
+    "1. mail.tm\n"
+    "2. mail.gw\n"
+    "3. 1secmail\n"
     "\n"
     "<b>Outcomes per account:</b>\n"
     "• ✅ created — form accepted, no verification wall\n"
