@@ -787,7 +787,7 @@ async def on_text(message: Message):
 # ==========================================================================
 
 async def main() -> int:
-    token = "9141929141:AAEuwTSfQF7jb63o8MoJTeN6LjL7TJtwiJs"
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token and len(sys.argv) > 1:
         token = sys.argv[1]
     if not token:
