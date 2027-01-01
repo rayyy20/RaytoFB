@@ -37,6 +37,9 @@ Commands:
     /setheadless on|off|auto
     /testtor         — verify tor connection + exit IP
     /help            — full help
+
+Email providers tried in order:
+    mail.tm → mail.gw → neverla → guerrilla
 """
 import asyncio
 import html
@@ -173,7 +176,7 @@ def gen_identity() -> dict[str, Any]:
 
 
 # ==========================================================================
-# Temp email: mail.tm → mail.gw → 1secmail
+# Temp email: mail.tm → mail.gw → neverla → guerrilla
 # ==========================================================================
 
 MAILTM_BASES = ("https://api.mail.tm", "https://api.mail.gw")
@@ -184,8 +187,11 @@ def _http_json(url: str, *, method: str = "GET",
                headers: dict | None = None,
                timeout: float = MAILTM_TIMEOUT) -> Any:
     h = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
-        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
     }
     if headers:
         h.update(headers)
@@ -199,10 +205,10 @@ def _http_json(url: str, *, method: str = "GET",
 
 
 def _pick_mail_domain(domains: Any) -> str | None:
-    """Extract one domain from {hydra:member: [...]}, {domains: [...]},
-    or a plain list of strings/dicts."""
+    """Extract one domain from hydra:member / public / domains / plain list."""
     if isinstance(domains, dict):
         items = (domains.get("hydra:member")
+                 or domains.get("public")
                  or domains.get("domains")
                  or domains.get("data")
                  or [])
@@ -220,10 +226,13 @@ def _pick_mail_domain(domains: Any) -> str | None:
 
 def _mailtm_create_on(base: str) -> dict[str, str] | None:
     try:
-        domains = _http_json(f"{base}/domains")
+        domains = _http_json(
+            f"{base}/domains",
+            headers={"Referer": "https://mail.tm/"},
+        )
         domain = _pick_mail_domain(domains)
         if not domain:
-            log.warning(f"{base}: no domains available")
+            log.warning(f"{base}: no active domains")
             return None
 
         username = "".join(random.choices(
@@ -235,11 +244,13 @@ def _mailtm_create_on(base: str) -> dict[str, str] | None:
             f"{base}/accounts",
             method="POST",
             data={"address": address, "password": password},
+            headers={"Referer": "https://mail.tm/"},
         )
         tok = _http_json(
             f"{base}/token",
             method="POST",
             data={"address": address, "password": password},
+            headers={"Referer": "https://mail.tm/"},
         )
         token = tok.get("token", "") if isinstance(tok, dict) else ""
         return {
@@ -261,39 +272,59 @@ def _mailtm_create_on(base: str) -> dict[str, str] | None:
         return None
 
 
-def _1secmail_create() -> dict[str, str] | None:
+def _neverla_create() -> dict[str, str] | None:
+    """Neverla Mail — keyless REST API, several active domains."""
     try:
-        url = ("https://www.1secmail.com/api/v1/"
-               "?action=genRandomMailbox&count=1")
-        resp = _http_json(url)
-        if isinstance(resp, list) and resp:
-            address = str(resp[0])
-        elif isinstance(resp, dict) and resp.get("address"):
-            address = str(resp["address"])
-        else:
-            log.warning(f"1secmail: unexpected {str(resp)[:120]}")
+        data = _http_json("https://mail.neverla.web.id/v1/domains")
+        domain = _pick_mail_domain(data)
+        if not domain:
+            log.warning("neverla: no active domains")
             return None
-        login, _, domain = address.partition("@")
+        username = "".join(random.choices(
+            string.ascii_lowercase + string.digits, k=10))
+        address = f"{username}@{domain}"
         return {
             "address": address,
             "password": "",
             "token": "",
-            "login": login,
-            "domain": domain,
-            "provider": "1secmail",
+            "provider": "neverla",
         }
     except Exception as exc:
-        log.warning(f"1secmail failed: {type(exc).__name__}: {exc}")
+        log.warning(f"neverla failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _guerrilla_create() -> dict[str, str] | None:
+    """Guerrilla Mail — classic public JSON API."""
+    try:
+        url = ("https://api.guerrillamail.com/ajax.php"
+               "?f=get_email_address&lang=en&ip=127.0.0.1"
+               "&agent=Mozilla_5.0")
+        data = _http_json(url)
+        if not isinstance(data, dict) or not data.get("email_addr"):
+            log.warning(f"guerrilla: unexpected {str(data)[:120]}")
+            return None
+        return {
+            "address": str(data["email_addr"]),
+            "password": "",
+            "token": str(data.get("sid_token", "")),
+            "provider": "guerrilla",
+        }
+    except Exception as exc:
+        log.warning(f"guerrilla failed: {type(exc).__name__}: {exc}")
         return None
 
 
 def mailtm_create_account() -> dict[str, str] | None:
-    """Try mail.tm, mail.gw, then 1secmail."""
+    """Try mail.tm → mail.gw → neverla → guerrilla."""
     for base in MAILTM_BASES:
         info = _mailtm_create_on(base)
         if info:
             return info
-    return _1secmail_create()
+    info = _neverla_create()
+    if info:
+        return info
+    return _guerrilla_create()
 
 
 # ==========================================================================
@@ -696,7 +727,8 @@ HELP = (
     "<b>Email providers tried in order:</b>\n"
     "1. mail.tm\n"
     "2. mail.gw\n"
-    "3. 1secmail\n"
+    "3. neverla\n"
+    "4. guerrilla\n"
     "\n"
     "<b>Outcomes per account:</b>\n"
     "• ✅ created — form accepted, no verification wall\n"
