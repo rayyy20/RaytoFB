@@ -3,14 +3,12 @@
 fb_creator_bot.py — Telegram bot for creating Facebook/Meta accounts.
 
 Full flow:
-    1. Tor + Firefox + temp email (neverla / mail.tm / mail.gw / guerrilla)
-    2. Fill Meta signup form (Shadow DOM + custom comboboxes)
+    1. neverla / mail.tm / mail.gw / guerrilla temp email
+    2. Tor + Firefox + Shadow DOM / React form filling (custom comboboxes)
     3. Submit
-    4. On "Confirm your account" page:
-       a) Auto-fetch verification code from the inbox API
-       b) Fallback: ask the operator in Telegram; browser stays open
-       c) Fill code + click Continue
-    5. Report final status (created / pending / failed + c_user)
+    4. On "Confirm your account": auto-fetch code from inbox API; if not
+       found in 30s, ask the operator in Telegram (browser stays open)
+    5. Classify by c_user cookie + body phrases + email_verified flag
 
 Run (PowerShell):
     $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
@@ -61,6 +59,7 @@ DEFAULT_PARALLEL = 1
 HTTP_TIMEOUT = 10
 CODE_WAIT_AUTO_SEC = 30
 CODE_WAIT_OPERATOR_SEC = 180
+CODE_FRESH_DELAY_SEC = 4.0  # let FB's email land in the inbox first
 
 
 @dataclass
@@ -102,7 +101,6 @@ _MAIN_LOOP: asyncio.AbstractEventLoop | None = None
 _ACTIVE_BOT: Bot | None = None
 _ACTIVE_CHAT_ID: int | None = None
 
-# email -> {"event": threading.Event, "code": str|None, "chat_id": int}
 _pending_codes: dict[str, dict[str, Any]] = {}
 _pending_lock = threading.Lock()
 
@@ -280,11 +278,11 @@ CODE_PATTERNS = [
 def _extract_code_from_text(text: str) -> str | None:
     if not text:
         return None
-    # Prefer code close to word "code"
-    for m in re.finditer(r"(?:code|رمز|pin)[^0-9A-Za-z]{0,30}([0-9]{4,8})", text, re.I):
+    for m in re.finditer(r"(?:code|رمز|pin)[^0-9A-Za-z]{0,30}([0-9]{4,8})",
+                         text, re.I):
         return m.group(1)
-    # Then nearby "FB-" / "confirmation"
-    for m in re.finditer(r"(?:confirm|facebook|meta)[^0-9]{0,60}([0-9]{5,6})", text, re.I):
+    for m in re.finditer(
+            r"(?:confirm|facebook|meta)[^0-9]{0,60}([0-9]{5,6})", text, re.I):
         return m.group(1)
     for pat in CODE_PATTERNS:
         m = pat.search(text)
@@ -345,8 +343,7 @@ def _fetch_code_guerrilla(info: dict[str, str], timeout: float) -> str | None:
     try:
         r = _http_json(
             "https://api.guerrillamail.com/ajax.php"
-            f"?f=check_email&seq=0&sid_token={token}",
-            timeout=timeout)
+            f"?f=check_email&seq=0&sid_token={token}", timeout=timeout)
         mails = r.get("list") if isinstance(r, dict) else []
         for m in (mails or [])[:10]:
             mid = m.get("mail_id")
@@ -370,9 +367,9 @@ def _fetch_code_neverla(info: dict[str, str], timeout: float) -> str | None:
     if not addr:
         return None
     candidates = [
+        f"https://mail.neverla.web.id/v1/inbox/{addr}",
         f"https://mail.neverla.web.id/v1/messages?address={addr}",
         f"https://mail.neverla.web.id/v1/messages/{addr}",
-        f"https://mail.neverla.web.id/v1/inbox/{addr}",
         f"https://mail.neverla.web.id/v1/emails/{addr}",
         f"https://mail.neverla.web.id/api/messages?email={addr}",
         f"https://mail.neverla.web.id/api/inbox/{addr}",
@@ -401,7 +398,6 @@ def fetch_verification_code(email_info: dict[str, str],
         return _fetch_code_guerrilla(email_info, timeout)
     if "neverla" in provider:
         return _fetch_code_neverla(email_info, timeout)
-    # try all
     for fn in (_fetch_code_mailtm, _fetch_code_neverla, _fetch_code_guerrilla):
         c = fn(email_info, timeout)
         if c:
@@ -411,8 +407,11 @@ def fetch_verification_code(email_info: dict[str, str],
 
 def wait_for_code(email_info: dict[str, str],
                   chat_id: int | None) -> str | None:
-    """Poll inbox API for CODE_WAIT_AUTO_SEC; if not found, ask operator in
-    Telegram and wait up to CODE_WAIT_OPERATOR_SEC."""
+    """Wait briefly so FB's email lands, then poll inbox for CODE_WAIT_AUTO_SEC.
+    If not found, ask the operator in Telegram and wait up to
+    CODE_WAIT_OPERATOR_SEC."""
+    time.sleep(CODE_FRESH_DELAY_SEC)
+
     deadline = time.monotonic() + CODE_WAIT_AUTO_SEC
     while time.monotonic() < deadline:
         code = fetch_verification_code(email_info, timeout=8.0)
@@ -424,7 +423,6 @@ def wait_for_code(email_info: dict[str, str],
     if chat_id is None or _ACTIVE_BOT is None:
         return None
 
-    # Manual fallback
     ev = threading.Event()
     slot = {"event": ev, "code": None, "chat_id": chat_id}
     with _pending_lock:
@@ -434,7 +432,7 @@ def wait_for_code(email_info: dict[str, str],
         chat_id,
         f"📩 <b>رمز التحقق مطلوب</b>\n"
         f"البريد: <code>{esc(email_info['address'])}</code>\n"
-        f"افتح صندوق البريد، وانسخ الرمز (6 أرقام) وأرسله هنا كرسالة.\n"
+        f"افتح صندوق البريد، وانسخ الرمز (5-6 أرقام) وأرسله هنا كرسالة.\n"
         f"البوت ينتظر {CODE_WAIT_OPERATOR_SEC} ثانية..."
     )
 
@@ -447,7 +445,7 @@ def wait_for_code(email_info: dict[str, str],
 
 
 # ==========================================================================
-# JS helpers
+# JS helpers — Shadow DOM + React portals + combobox dropdowns
 # ==========================================================================
 
 JS_HELPERS = r"""
@@ -606,7 +604,8 @@ window.__fb.fillCode = function(code) {
     for (const el of inputs) {
         const info = window.__fb.info(el);
         if (info.indexOf('code') !== -1 || info.indexOf('رمز') !== -1
-            || el.inputMode === 'numeric' || el.maxLength === 6) {
+            || el.inputMode === 'numeric' || el.maxLength === 6
+            || el.maxLength === 5) {
             target = el;
             break;
         }
@@ -863,6 +862,11 @@ window.__fb.dumpInputs = function() {
             + `aria="${(e.getAttribute('aria-label')||'').slice(0,30)}" `
             + `name="${e.name}" id="${e.id}" parent="${pt}"`;
     });
+};
+
+window.__fb.readDropdowns = function() {
+    const triggers = window.__fb.dropdownTriggers();
+    return triggers.slice(0, 10).map(t => `"${t.text}" aria="${t.aria}"`);
 };
 """
 
@@ -1166,7 +1170,8 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
     return (True, "ok")
 
 
-def _wait_outcome(driver, orig_url: str, orig_body: str, timeout: float = 20.0) -> None:
+def _wait_outcome(driver, orig_url: str, orig_body: str,
+                  timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         time.sleep(1.2)
@@ -1195,6 +1200,7 @@ VERIFY_PHRASES = (
     "confirm your account", "confirm your email", "we sent a code",
     "enter the code", "verify your email", "check your email",
     "6-digit code", "we sent a code to", "enter the 6-digit",
+    "enter the confirmation code", "confirmation code",
 )
 
 REJECT_PHRASES = (
@@ -1202,7 +1208,9 @@ REJECT_PHRASES = (
     "couldn’t create an account", "couldn’t create your account",
     "we can't create an account", "we can't create your account",
     "unable to create an account", "unable to create your account",
-    "sorry, something went wrong", "an error occurred, please try again",
+    "sorry, something went wrong",
+    "an error occurred during your registration",
+    "an error occurred, please try again",
     "this email is not allowed",
 )
 
@@ -1210,9 +1218,6 @@ REJECT_PHRASES = (
 def _handle_confirm_page(driver, email_info: dict[str, str],
                          chat_id: int | None,
                          result: dict[str, Any]) -> bool:
-    """We're on the Confirm your account page. Fetch/ask for code, fill,
-    click Continue. Returns True if resolved (moved on), False otherwise."""
-    body = _visible_text(driver)
     log.info(f"confirm-page detected. email={email_info['address']}")
 
     code = wait_for_code(email_info, chat_id)
@@ -1244,6 +1249,7 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
         result["status"] = "failed"
         result["reason"] = "captcha_after_code"
         result["url"] = cur_url
+        result["email_verified"] = False
         return True
 
     c_user = _wait_for_c_user(driver, timeout=6.0)
@@ -1251,22 +1257,34 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
         result["c_user"] = c_user
         result["status"] = "created"
         result["url"] = cur_url
+        code_rejected = (
+            "confirmation code you entered is invalid" in cur_body
+            or "invalid or has expired" in cur_body
+            or "the code you entered is invalid" in cur_body
+        )
+        result["email_verified"] = not code_rejected
+        if code_rejected:
+            log.info(f"email NOT verified for {email_info['address']} "
+                     f"(c_user={c_user}, code rejected)")
+        else:
+            log.info(f"email verified for {email_info['address']} "
+                     f"(c_user={c_user})")
         return True
 
-    # If still on confirm page, code was wrong or there's another step
     if any(p in cur_body for p in VERIFY_PHRASES):
         result["status"] = "failed"
         result["reason"] = "code_rejected_or_another_step"
         result["url"] = cur_url
+        result["email_verified"] = False
         return True
 
     if "checkpoint" in cur_url.lower():
         result["status"] = "failed"
         result["reason"] = "checkpoint"
         result["url"] = cur_url
+        result["email_verified"] = False
         return True
 
-    # Some other page — ambiguous
     result["status"] = "pending"
     result["reason"] = "post_code_unknown"
     result["url"] = cur_url
@@ -1348,9 +1366,7 @@ def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]
             result["url"] = cur_url
             return result
 
-        # Confirm-your-account page?
         if any(p in body_low for p in VERIFY_PHRASES):
-            # Try to auto/manual confirm
             if _handle_confirm_page(driver, email_info, chat_id, result):
                 return result
             result["status"] = "pending"
@@ -1389,7 +1405,8 @@ def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]
         log.info(f"create: done {email_info['address']} "
                  f"status={result.get('status')} "
                  f"reason={result.get('reason', '')} "
-                 f"c_user={result.get('c_user', '')}")
+                 f"c_user={result.get('c_user', '')} "
+                 f"email_verified={result.get('email_verified')}")
         if driver:
             try:
                 driver.quit()
@@ -1447,9 +1464,14 @@ def _fmt(r: dict) -> str:
     epw = str(r.get("email_password", "") or "")
     prov = esc(r.get("email_provider", "?"))
     cu = str(r.get("c_user", "") or "")
+    ev = r.get("email_verified")
 
     if st == "created":
         line = f"  ✅ <code>{email}</code> / pw <code>{esc(pw)}...</code>"
+        if ev is True:
+            line += " ✓ verified"
+        elif ev is False:
+            line += " ⚠️ unverified"
         if cu:
             line += f" / c_user <code>{esc(cu)}</code>"
     elif st == "pending":
@@ -1517,7 +1539,7 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
 
 
 # ==========================================================================
-# Tor
+# Tor helpers
 # ==========================================================================
 
 def _tor_port_check(port: int) -> None:
@@ -1581,10 +1603,14 @@ HELP = (
     "<code>/setfirefox PATH</code> — firefox binary\n"
     "<code>/setheadless on|off|auto</code>\n"
     "<code>/testtor</code> — tor exit IP\n"
+    "<code>/code EMAIL CODE</code> — set verification code manually\n"
     "<code>/help</code> — this message\n"
     "\n"
-    "إذا ظهرت صفحة <b>Confirm your account</b> ولا يُقرأ الكود تلقائياً، "
-    "البوت يطلب منك الرمز في تلغرام — أرسله كرسالة (6 أرقام) وسيُدخل تلقائياً."
+    "<b>Outcomes:</b>\n"
+    "✅ created — account exists (c_user set)\n"
+    "   ✓ verified / ⚠️ unverified / (blank = unknown)\n"
+    "⏳ pending — verification page reached, no c_user yet\n"
+    "❌ failed — captcha / checkpoint / rejection"
 )
 
 
@@ -1679,7 +1705,6 @@ async def cmd_stop(m: Message):
         await m.answer("no active job")
         return
     _active_job.cancelled = True
-    # also release any pending code waits so threads can exit
     with _pending_lock:
         for slot in _pending_codes.values():
             slot["event"].set()
@@ -1734,7 +1759,6 @@ async def cmd_create(m: Message):
 
 @router.message(Command("code"))
 async def cmd_code(m: Message):
-    """Explicit form: /code EMAIL CODE"""
     parts = (m.text or "").split(maxsplit=2)
     if len(parts) < 3:
         await m.answer("usage: <code>/code EMAIL CODE</code>",
@@ -1758,10 +1782,8 @@ async def on_text(m: Message):
     t = (m.text or "").strip()
     if not t or t.startswith("/"):
         return
-    # If there is a pending code request and text looks like a code — deliver
     if re.fullmatch(r"[A-Za-z0-9]{4,8}", t) and _pending_codes:
         with _pending_lock:
-            # match to the most recently added pending request
             email = list(_pending_codes.keys())[-1]
             slot = _pending_codes[email]
             slot["code"] = t
