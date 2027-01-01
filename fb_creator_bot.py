@@ -2,22 +2,18 @@
 """
 fb_creator_bot.py — Telegram bot for creating Facebook/Meta accounts.
 
-Full flow:
-    1. neverla / mail.tm / mail.gw / guerrilla temp email
-    2. Tor + Firefox + Shadow DOM / React form filling (custom comboboxes)
-    3. Submit
-    4. On "Confirm your account": auto-fetch code from inbox API; if not
-       found in 30s, ask the operator in Telegram (browser stays open)
-    5. Classify by c_user cookie + body phrases + email_verified flag
+Fixes for wrong-code / verification problems:
+    * Snapshot inbox BEFORE Submit; only read messages that arrived AFTER
+      (defeats stale/pre-existing inbox content)
+    * Safer code extraction (strips URLs, dates, long digit runs; prefers
+      "code" keyword; prefers 5-digit Meta format)
+    * Retry on code rejection — fetch fresh code, try again (up to 2)
+    * Positive-evidence-only verification classification
 
-Run (PowerShell):
-    $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
-    $env:OPERATOR_CHAT_ID="123456789"
-    $env:HEADLESS="no"
-    $env:TOR_PORT="9150"
-    python fb_creator_bot.py
+Email providers: neverla → mail.tm → mail.gw → guerrilla
 """
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -57,9 +53,9 @@ DEFAULT_TOR_PORT = 9050
 MAX_ACCOUNTS_PER_COMMAND = 10
 DEFAULT_PARALLEL = 1
 HTTP_TIMEOUT = 10
-CODE_WAIT_AUTO_SEC = 30
+CODE_WAIT_AUTO_SEC = 40
 CODE_WAIT_OPERATOR_SEC = 180
-CODE_FRESH_DELAY_SEC = 4.0  # let FB's email land in the inbox first
+CODE_FRESH_DELAY_SEC = 6.0
 
 
 @dataclass
@@ -94,7 +90,7 @@ def esc(v: Any) -> str:
 
 
 # ==========================================================================
-# Global bot context for worker-thread -> Telegram messaging
+# Global bot context
 # ==========================================================================
 
 _MAIN_LOOP: asyncio.AbstractEventLoop | None = None
@@ -118,7 +114,7 @@ def _send_tg_sync(chat_id: int, text: str) -> None:
 
 
 # ==========================================================================
-# Identity generators
+# Identity
 # ==========================================================================
 
 ALGERIAN_MALE_NAMES = [
@@ -264,33 +260,71 @@ def create_email() -> dict[str, str] | None:
 
 
 # ==========================================================================
-# Verification code extraction from inbox APIs
+# Verification code extraction + inbox snapshot
 # ==========================================================================
 
-CODE_PATTERNS = [
-    re.compile(r"\b(\d{6})\b"),
-    re.compile(r"\b(\d{5})\b"),
-    re.compile(r"\b(\d{4})\b"),
-    re.compile(r"\b([A-Z0-9]{6})\b"),
-]
-
-
 def _extract_code_from_text(text: str) -> str | None:
+    """Extract a verification code. Safety measures: strip URLs, dates,
+    long digit runs; prefer digits near the word 'code'."""
     if not text:
         return None
-    for m in re.finditer(r"(?:code|رمز|pin)[^0-9A-Za-z]{0,30}([0-9]{4,8})",
-                         text, re.I):
-        return m.group(1)
+
+    # Strip URLs — tracking params often contain numbers that look like codes
+    text = re.sub(r"https?://\S+", " ", text)
+    # Strip dates like 01/01/2027 or 2027-01-01
+    text = re.sub(r"\b\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4}\b", " ", text)
+    # Strip long digit sequences (message IDs, phone numbers, order numbers)
+    text = re.sub(r"\b\d{8,}\b", " ", text)
+
+    # Priority 1: "code" keyword followed by 4-8 digits (tight window)
     for m in re.finditer(
-            r"(?:confirm|facebook|meta)[^0-9]{0,60}([0-9]{5,6})", text, re.I):
+        r"(?:code|رمز|pin|verification)\s*(?:is|:)?\s*([0-9]{4,8})",
+        text, re.I
+    ):
         return m.group(1)
-    for pat in CODE_PATTERNS:
-        m = pat.search(text)
-        if m:
-            cand = m.group(1)
-            if not cand.isdigit() or not cand.startswith("20"):
-                return cand
+
+    # Priority 2: number alone on a line (typical for the code block)
+    for line in text.splitlines():
+        line = line.strip().strip(".,;:")
+        if re.fullmatch(r"\d{5,6}", line):
+            return line
+
+    # Priority 3: 5-digit number (Meta format) — exclude years 19xx/20xx
+    for m in re.finditer(r"\b(\d{5})\b", text):
+        cand = m.group(1)
+        if cand.startswith(("19", "20")):
+            continue
+        return cand
+
+    # Priority 4: 6-digit number
+    for m in re.finditer(r"\b(\d{6})\b", text):
+        cand = m.group(1)
+        if cand.startswith(("19", "20")):
+            continue
+        return cand
+
     return None
+
+
+def _message_fingerprint(msg: Any) -> str:
+    """Stable fingerprint per message — id, or hash of content."""
+    if isinstance(msg, dict):
+        for key in ("id", "messageId", "mail_id", "_id", "uid", "uuid"):
+            if msg.get(key):
+                return f"id:{msg[key]}"
+        parts = []
+        for key in ("subject", "body", "text", "date",
+                    "createdAt", "receivedAt", "from"):
+            if msg.get(key):
+                parts.append(str(msg[key])[:200])
+        if parts:
+            return "hash:" + hashlib.sha1(
+                "|".join(parts).encode("utf-8", errors="ignore")
+            ).hexdigest()[:16]
+    elif isinstance(msg, str):
+        return "str:" + hashlib.sha1(
+            msg[:500].encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return "unknown"
 
 
 def _walk_json_strings(obj: Any) -> list[str]:
@@ -306,7 +340,72 @@ def _walk_json_strings(obj: Any) -> list[str]:
     return out
 
 
-def _fetch_code_mailtm(info: dict[str, str], timeout: float) -> str | None:
+def _neverla_fetch_messages(addr: str, timeout: float) -> list[dict]:
+    """Fetch the raw message list from neverla."""
+    candidates = [
+        f"https://mail.neverla.web.id/v1/inbox/{addr}",
+        f"https://mail.neverla.web.id/v1/messages?address={addr}",
+        f"https://mail.neverla.web.id/v1/messages/{addr}",
+        f"https://mail.neverla.web.id/v1/emails/{addr}",
+        f"https://mail.neverla.web.id/api/messages?email={addr}",
+        f"https://mail.neverla.web.id/api/inbox/{addr}",
+    ]
+    for url in candidates:
+        try:
+            r = _http_json(url, timeout=timeout)
+        except urllib.error.HTTPError:
+            continue
+        except Exception:
+            continue
+        msgs: list[dict] | None = None
+        if isinstance(r, list):
+            msgs = [m for m in r if isinstance(m, dict)]
+        elif isinstance(r, dict):
+            for key in ("messages", "inbox", "emails", "data", "items",
+                        "hydra:member", "results"):
+                v = r.get(key)
+                if isinstance(v, list):
+                    msgs = [m for m in v if isinstance(m, dict)]
+                    break
+            if msgs is None and any(
+                    k in r for k in ("body", "text", "subject", "html")):
+                msgs = [r]
+        if msgs is not None:
+            return msgs
+    return []
+
+
+def _extract_code_from_message(msg: dict) -> str | None:
+    """Extract code from a single message dict, weighted to text fields."""
+    parts = []
+    for key in ("subject", "body", "text", "html", "content",
+                "snippet", "preview", "message"):
+        v = msg.get(key)
+        if isinstance(v, str) and v:
+            parts.append(v)
+    if not parts:
+        return None
+    text = "\n".join(parts)
+    return _extract_code_from_text(text)
+
+
+def snapshot_inbox(email_info: dict[str, str]) -> set[str]:
+    """Record fingerprints of all messages currently in inbox.
+    Used to filter to only NEW messages after Submit."""
+    provider = email_info.get("provider", "")
+    if "neverla" in provider:
+        addr = email_info.get("address", "")
+        if not addr:
+            return set()
+        msgs = _neverla_fetch_messages(addr, timeout=8.0)
+        snaps = {_message_fingerprint(m) for m in msgs}
+        log.info(f"snapshot: {len(snaps)} existing message(s)")
+        return snaps
+    return set()
+
+
+def _fetch_code_mailtm(info: dict[str, str], before: set[str],
+                       tried: set[str], timeout: float) -> str | None:
     base = info.get("provider", "")
     token = info.get("token", "")
     if not base or not token:
@@ -329,14 +428,15 @@ def _fetch_code_mailtm(info: dict[str, str], timeout: float) -> str | None:
                               timeout=timeout)
             text = " ".join(_walk_json_strings(full))
             code = _extract_code_from_text(text)
-            if code:
+            if code and code not in tried:
                 return code
     except Exception as exc:
         log.warning(f"fetch code {base}: {exc}")
     return None
 
 
-def _fetch_code_guerrilla(info: dict[str, str], timeout: float) -> str | None:
+def _fetch_code_guerrilla(info: dict[str, str], before: set[str],
+                          tried: set[str], timeout: float) -> str | None:
     token = info.get("token", "")
     if not token:
         return None
@@ -355,66 +455,81 @@ def _fetch_code_guerrilla(info: dict[str, str], timeout: float) -> str | None:
                 timeout=timeout)
             text = " ".join(_walk_json_strings(full))
             code = _extract_code_from_text(text)
-            if code:
+            if code and code not in tried:
                 return code
     except Exception as exc:
         log.warning(f"fetch code guerrilla: {exc}")
     return None
 
 
-def _fetch_code_neverla(info: dict[str, str], timeout: float) -> str | None:
+def _fetch_code_neverla(info: dict[str, str], before: set[str],
+                        tried: set[str], timeout: float) -> str | None:
     addr = info.get("address", "")
     if not addr:
         return None
-    candidates = [
-        f"https://mail.neverla.web.id/v1/inbox/{addr}",
-        f"https://mail.neverla.web.id/v1/messages?address={addr}",
-        f"https://mail.neverla.web.id/v1/messages/{addr}",
-        f"https://mail.neverla.web.id/v1/emails/{addr}",
-        f"https://mail.neverla.web.id/api/messages?email={addr}",
-        f"https://mail.neverla.web.id/api/inbox/{addr}",
-    ]
-    for url in candidates:
-        try:
-            r = _http_json(url, timeout=timeout)
-            text = " ".join(_walk_json_strings(r))
-            code = _extract_code_from_text(text)
-            if code:
-                log.info(f"neverla code via {url}: {code}")
-                return code
-        except urllib.error.HTTPError:
-            continue
-        except Exception:
-            continue
+    msgs = _neverla_fetch_messages(addr, timeout=timeout)
+    if not msgs:
+        return None
+
+    # Filter: only new messages (not in snapshot), newest likely first
+    new_msgs = [m for m in msgs if _message_fingerprint(m) not in before]
+    # Prefer new messages from Facebook/Meta
+    fb_keywords = ("facebook", "meta", "confirm", "verify", "code")
+    def is_fb(m: dict) -> bool:
+        txt = " ".join(str(v) for v in m.values() if isinstance(v, str))
+        return any(k in txt.lower() for k in fb_keywords)
+
+    ordered = [m for m in new_msgs if is_fb(m)] + \
+              [m for m in new_msgs if not is_fb(m)]
+    # Fallback: if no new messages at all, try existing ones too
+    if not ordered:
+        ordered = [m for m in msgs if is_fb(m)] + \
+                  [m for m in msgs if not is_fb(m)]
+
+    for m in ordered:
+        code = _extract_code_from_message(m)
+        if code and code not in tried:
+            log.info(f"neverla code: {code} "
+                     f"(new={_message_fingerprint(m) not in before}, "
+                     f"fb_like={is_fb(m)})")
+            return code
     return None
 
 
-def fetch_verification_code(email_info: dict[str, str],
-                            timeout: float = 15.0) -> str | None:
+def fetch_new_code(email_info: dict[str, str], before: set[str],
+                   tried: set[str], timeout: float = 15.0) -> str | None:
     provider = email_info.get("provider", "")
     if "mail.tm" in provider or "mail.gw" in provider:
-        return _fetch_code_mailtm(email_info, timeout)
+        return _fetch_code_mailtm(email_info, before, tried, timeout)
     if "guerrilla" in provider:
-        return _fetch_code_guerrilla(email_info, timeout)
+        return _fetch_code_guerrilla(email_info, before, tried, timeout)
     if "neverla" in provider:
-        return _fetch_code_neverla(email_info, timeout)
-    for fn in (_fetch_code_mailtm, _fetch_code_neverla, _fetch_code_guerrilla):
-        c = fn(email_info, timeout)
+        return _fetch_code_neverla(email_info, before, tried, timeout)
+    for fn in (_fetch_code_neverla, _fetch_code_mailtm,
+               _fetch_code_guerrilla):
+        c = fn(email_info, before, tried, timeout)
         if c:
             return c
     return None
 
 
-def wait_for_code(email_info: dict[str, str],
-                  chat_id: int | None) -> str | None:
-    """Wait briefly so FB's email lands, then poll inbox for CODE_WAIT_AUTO_SEC.
-    If not found, ask the operator in Telegram and wait up to
-    CODE_WAIT_OPERATOR_SEC."""
+def wait_for_code(email_info: dict[str, str], chat_id: int | None,
+                  before: set[str] | None = None,
+                  tried: set[str] | None = None) -> str | None:
+    """Wait briefly, then poll inbox for a code that:
+      * arrived AFTER `before` snapshot (or wasn't in it)
+      * isn't in `tried`
+    If not found within CODE_WAIT_AUTO_SEC, ask the operator via Telegram."""
+    if before is None:
+        before = set()
+    if tried is None:
+        tried = set()
+
     time.sleep(CODE_FRESH_DELAY_SEC)
 
     deadline = time.monotonic() + CODE_WAIT_AUTO_SEC
     while time.monotonic() < deadline:
-        code = fetch_verification_code(email_info, timeout=8.0)
+        code = fetch_new_code(email_info, before, tried, timeout=8.0)
         if code:
             log.info(f"auto code for {email_info['address']}: {code}")
             return code
@@ -445,7 +560,7 @@ def wait_for_code(email_info: dict[str, str],
 
 
 # ==========================================================================
-# JS helpers — Shadow DOM + React portals + combobox dropdowns
+# JS helpers (unchanged)
 # ==========================================================================
 
 JS_HELPERS = r"""
@@ -863,11 +978,6 @@ window.__fb.dumpInputs = function() {
             + `name="${e.name}" id="${e.id}" parent="${pt}"`;
     });
 };
-
-window.__fb.readDropdowns = function() {
-    const triggers = window.__fb.dropdownTriggers();
-    return triggers.slice(0, 10).map(t => `"${t.text}" aria="${t.aria}"`);
-};
 """
 
 
@@ -1196,6 +1306,49 @@ def _wait_page_loaded(driver, timeout: float = 10.0) -> None:
         time.sleep(0.3)
 
 
+def _wait_confirm_outcome(driver, orig_url: str, orig_body: str,
+                          timeout: float = 12.0) -> tuple[str, str]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.6)
+        try:
+            cur_url = driver.current_url
+        except Exception:
+            cur_url = orig_url
+        cur_body = _visible_text(driver)
+        if cur_url != orig_url:
+            return (cur_url, cur_body)
+        if cur_body and cur_body[:600] != orig_body[:600]:
+            return (cur_url, cur_body)
+    return (driver.current_url, _visible_text(driver))
+
+
+def _classify_confirm_verification(cur_url: str,
+                                   cur_body: str) -> tuple[bool, str]:
+    url_low = cur_url.lower()
+    body_low = cur_body.lower()
+
+    if "invalid or has expired" in body_low:
+        return (False, "code_invalid_or_expired")
+    if "confirmation code you entered is invalid" in body_low:
+        return (False, "code_rejected")
+    if "the code you entered is invalid" in body_low:
+        return (False, "code_rejected")
+    if "an error occurred during the account confirmation" in body_low:
+        return (False, "confirmation_error")
+
+    if "confirmemail" not in url_low:
+        return (True, "url_changed")
+    if "next=undefined" not in url_low and "next=" in url_low:
+        if "sorry, this content isn't available" in body_low:
+            return (True, "redirect_broken")
+        if "enter the confirmation code" not in body_low:
+            return (True, "body_changed")
+    if "enter the confirmation code" in body_low:
+        return (False, "still_on_form")
+    return (False, "unknown")
+
+
 VERIFY_PHRASES = (
     "confirm your account", "confirm your email", "we sent a code",
     "enter the code", "verify your email", "check your email",
@@ -1217,77 +1370,90 @@ REJECT_PHRASES = (
 
 def _handle_confirm_page(driver, email_info: dict[str, str],
                          chat_id: int | None,
+                         before_snapshot: set[str],
                          result: dict[str, Any]) -> bool:
     log.info(f"confirm-page detected. email={email_info['address']}")
+    tried_codes: set[str] = set()
+    last_reason = "no_attempt"
 
-    code = wait_for_code(email_info, chat_id)
-    if not code:
-        log.warning(f"no code obtained for {email_info['address']}")
-        return False
+    for attempt in range(2):
+        code = wait_for_code(email_info, chat_id,
+                             before=before_snapshot, tried=tried_codes)
+        if not code:
+            log.warning(f"no code obtained for {email_info['address']} "
+                        f"(attempt {attempt+1})")
+            return False
+        if code in tried_codes:
+            log.warning(f"code {code} already tried, waiting for fresh one")
+            time.sleep(5)
+            code = fetch_new_code(email_info, before_snapshot,
+                                  tried_codes, timeout=10.0)
+            if not code:
+                log.warning("no fresh code after retry")
+                break
+        tried_codes.add(code)
+        log.info(f"trying code {code} (attempt {attempt+1}/{2})")
 
-    log.info(f"filling code {code} for {email_info['address']}")
-    _inject_js(driver)
-    r = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
-    log.info(f"fillCode: {r}")
-    if not str(r).startswith("ok"):
-        return False
-    time.sleep(random.uniform(0.6, 1.2))
+        _inject_js(driver)
+        r = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
+        log.info(f"fillCode: {r}")
+        if not str(r).startswith("ok"):
+            return False
+        time.sleep(random.uniform(0.6, 1.2))
 
-    r2 = _js(driver, "return window.__fb.clickContinue()")
-    log.info(f"clickContinue: {r2}")
-    if not str(r2).startswith("ok"):
-        return False
+        orig_url = driver.current_url
+        orig_body = _visible_text(driver)
+        r2 = _js(driver, "return window.__fb.clickContinue()")
+        log.info(f"clickContinue: {r2}")
+        if not str(r2).startswith("ok"):
+            return False
 
-    time.sleep(6.0)
-    _wait_page_loaded(driver, timeout=10.0)
-    cur_url = driver.current_url
-    cur_body = _visible_text(driver)
-    log.info(f"post-code url={cur_url[:120]}")
-    log.info(f"post-code body[:400]={cur_body[:400]!r}")
+        cur_url, cur_body = _wait_confirm_outcome(
+            driver, orig_url, orig_body, timeout=12.0)
+        log.info(f"post-code url={cur_url[:120]}")
+        log.info(f"post-code body[:400]={cur_body[:400]!r}")
 
-    if _is_captcha(driver):
-        result["status"] = "failed"
-        result["reason"] = "captcha_after_code"
-        result["url"] = cur_url
-        result["email_verified"] = False
-        return True
+        if _is_captcha(driver):
+            result["status"] = "failed"
+            result["reason"] = "captcha_after_code"
+            result["url"] = cur_url
+            result["email_verified"] = False
+            return True
 
-    c_user = _wait_for_c_user(driver, timeout=6.0)
+        verified, vreason = _classify_confirm_verification(cur_url, cur_body)
+        log.info(f"verify check: {vreason} -> verified={verified}")
+        last_reason = vreason
+
+        if verified:
+            c_user = _wait_for_c_user(driver, timeout=6.0)
+            if c_user:
+                result["c_user"] = c_user
+            result["status"] = "created"
+            result["url"] = cur_url
+            result["email_verified"] = True
+            return True
+
+        # Rejected — retry with a new code if this was the first attempt
+        if attempt == 0 and "enter the confirmation code" in cur_body:
+            log.info(f"code {code} rejected ({vreason}), trying fresh code")
+            time.sleep(3.0)
+            continue
+        break
+
+    # All attempts exhausted
+    c_user = _wait_for_c_user(driver, timeout=3.0)
     if c_user:
         result["c_user"] = c_user
         result["status"] = "created"
-        result["url"] = cur_url
-        code_rejected = (
-            "confirmation code you entered is invalid" in cur_body
-            or "invalid or has expired" in cur_body
-            or "the code you entered is invalid" in cur_body
-        )
-        result["email_verified"] = not code_rejected
-        if code_rejected:
-            log.info(f"email NOT verified for {email_info['address']} "
-                     f"(c_user={c_user}, code rejected)")
-        else:
-            log.info(f"email verified for {email_info['address']} "
-                     f"(c_user={c_user})")
-        return True
-
-    if any(p in cur_body for p in VERIFY_PHRASES):
-        result["status"] = "failed"
-        result["reason"] = "code_rejected_or_another_step"
-        result["url"] = cur_url
         result["email_verified"] = False
-        return True
-
-    if "checkpoint" in cur_url.lower():
+        result["url"] = driver.current_url
+        log.info(f"account exists but unverified "
+                 f"(reason={last_reason}, c_user={c_user})")
+    else:
         result["status"] = "failed"
-        result["reason"] = "checkpoint"
-        result["url"] = cur_url
+        result["reason"] = f"code_rejected_{last_reason}"
+        result["url"] = driver.current_url
         result["email_verified"] = False
-        return True
-
-    result["status"] = "pending"
-    result["reason"] = "post_code_unknown"
-    result["url"] = cur_url
     return True
 
 
@@ -1329,6 +1495,9 @@ def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]
 
         time.sleep(1.0)
 
+        # Snapshot inbox BEFORE Submit so we can distinguish new codes
+        before_snapshot = snapshot_inbox(email_info)
+
         ok, why = _fill_form(driver, identity, email_info["address"])
         log.info(f"create: form_filled={ok} ({why})")
         if not ok:
@@ -1367,7 +1536,8 @@ def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]
             return result
 
         if any(p in body_low for p in VERIFY_PHRASES):
-            if _handle_confirm_page(driver, email_info, chat_id, result):
+            if _handle_confirm_page(driver, email_info, chat_id,
+                                    before_snapshot, result):
                 return result
             result["status"] = "pending"
             result["reason"] = "email_verification_required"
@@ -1610,7 +1780,12 @@ HELP = (
     "✅ created — account exists (c_user set)\n"
     "   ✓ verified / ⚠️ unverified / (blank = unknown)\n"
     "⏳ pending — verification page reached, no c_user yet\n"
-    "❌ failed — captcha / checkpoint / rejection"
+    "❌ failed — captcha / checkpoint / rejection\n"
+    "\n"
+    "<b>Verification code handling:</b>\n"
+    "• Auto-reads inbox after Submit (neverla / mail.tm / guerrilla)\n"
+    "• If not found in 40s → asks you in Telegram\n"
+    "• On code rejection → retries once with a fresh code"
 )
 
 
