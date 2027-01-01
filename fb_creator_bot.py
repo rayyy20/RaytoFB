@@ -2,13 +2,22 @@
 """
 fb_creator_bot.py — Telegram bot for creating Facebook/Meta accounts.
 
-Handles the new Meta signup form:
-    * Shadow DOM + React portals
-    * Custom combobox dropdowns for Birthday (Month/Day/Year) and Gender
-    * Native <select> fallback for older form
-    * React-compatible input filling via native value setter + events
+Full flow:
+    1. Tor + Firefox + temp email (neverla / mail.tm / mail.gw / guerrilla)
+    2. Fill Meta signup form (Shadow DOM + custom comboboxes)
+    3. Submit
+    4. On "Confirm your account" page:
+       a) Auto-fetch verification code from the inbox API
+       b) Fallback: ask the operator in Telegram; browser stays open
+       c) Fill code + click Continue
+    5. Report final status (created / pending / failed + c_user)
 
-Email providers (in order): neverla → mail.tm → mail.gw → guerrilla
+Run (PowerShell):
+    $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
+    $env:OPERATOR_CHAT_ID="123456789"
+    $env:HEADLESS="no"
+    $env:TOR_PORT="9150"
+    python fb_creator_bot.py
 """
 import asyncio
 import html
@@ -16,11 +25,14 @@ import json
 import logging
 import os
 import random
+import re
 import socket
 import string
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -45,8 +57,10 @@ log = logging.getLogger("fb_creator_bot")
 
 DEFAULT_TOR_PORT = 9050
 MAX_ACCOUNTS_PER_COMMAND = 10
-DEFAULT_PARALLEL = 2
+DEFAULT_PARALLEL = 1
 HTTP_TIMEOUT = 10
+CODE_WAIT_AUTO_SEC = 30
+CODE_WAIT_OPERATOR_SEC = 180
 
 
 @dataclass
@@ -78,6 +92,31 @@ _config.detect_headless()
 
 def esc(v: Any) -> str:
     return html.escape(str(v))
+
+
+# ==========================================================================
+# Global bot context for worker-thread -> Telegram messaging
+# ==========================================================================
+
+_MAIN_LOOP: asyncio.AbstractEventLoop | None = None
+_ACTIVE_BOT: Bot | None = None
+_ACTIVE_CHAT_ID: int | None = None
+
+# email -> {"event": threading.Event, "code": str|None, "chat_id": int}
+_pending_codes: dict[str, dict[str, Any]] = {}
+_pending_lock = threading.Lock()
+
+
+def _send_tg_sync(chat_id: int, text: str) -> None:
+    if _ACTIVE_BOT is None or _MAIN_LOOP is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            _ACTIVE_BOT.send_message(chat_id, text, parse_mode=ParseMode.HTML),
+            _MAIN_LOOP,
+        )
+    except Exception as exc:
+        log.warning(f"send_tg_sync failed: {exc}")
 
 
 # ==========================================================================
@@ -227,7 +266,188 @@ def create_email() -> dict[str, str] | None:
 
 
 # ==========================================================================
-# JS helpers — Shadow DOM + React portals + combobox dropdowns
+# Verification code extraction from inbox APIs
+# ==========================================================================
+
+CODE_PATTERNS = [
+    re.compile(r"\b(\d{6})\b"),
+    re.compile(r"\b(\d{5})\b"),
+    re.compile(r"\b(\d{4})\b"),
+    re.compile(r"\b([A-Z0-9]{6})\b"),
+]
+
+
+def _extract_code_from_text(text: str) -> str | None:
+    if not text:
+        return None
+    # Prefer code close to word "code"
+    for m in re.finditer(r"(?:code|رمز|pin)[^0-9A-Za-z]{0,30}([0-9]{4,8})", text, re.I):
+        return m.group(1)
+    # Then nearby "FB-" / "confirmation"
+    for m in re.finditer(r"(?:confirm|facebook|meta)[^0-9]{0,60}([0-9]{5,6})", text, re.I):
+        return m.group(1)
+    for pat in CODE_PATTERNS:
+        m = pat.search(text)
+        if m:
+            cand = m.group(1)
+            if not cand.isdigit() or not cand.startswith("20"):
+                return cand
+    return None
+
+
+def _walk_json_strings(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            out.extend(_walk_json_strings(v))
+    elif isinstance(obj, list):
+        for v in obj:
+            out.extend(_walk_json_strings(v))
+    return out
+
+
+def _fetch_code_mailtm(info: dict[str, str], timeout: float) -> str | None:
+    base = info.get("provider", "")
+    token = info.get("token", "")
+    if not base or not token:
+        return None
+    try:
+        r = _http_json(f"{base}/messages?page=1",
+                       headers={"Authorization": f"Bearer {token}"},
+                       timeout=timeout)
+        items = []
+        if isinstance(r, dict):
+            items = r.get("hydra:member") or r.get("messages") or []
+        elif isinstance(r, list):
+            items = r
+        for msg in items:
+            mid = msg.get("id") if isinstance(msg, dict) else None
+            if not mid:
+                continue
+            full = _http_json(f"{base}/messages/{mid}",
+                              headers={"Authorization": f"Bearer {token}"},
+                              timeout=timeout)
+            text = " ".join(_walk_json_strings(full))
+            code = _extract_code_from_text(text)
+            if code:
+                return code
+    except Exception as exc:
+        log.warning(f"fetch code {base}: {exc}")
+    return None
+
+
+def _fetch_code_guerrilla(info: dict[str, str], timeout: float) -> str | None:
+    token = info.get("token", "")
+    if not token:
+        return None
+    try:
+        r = _http_json(
+            "https://api.guerrillamail.com/ajax.php"
+            f"?f=check_email&seq=0&sid_token={token}",
+            timeout=timeout)
+        mails = r.get("list") if isinstance(r, dict) else []
+        for m in (mails or [])[:10]:
+            mid = m.get("mail_id")
+            if not mid:
+                continue
+            full = _http_json(
+                "https://api.guerrillamail.com/ajax.php"
+                f"?f=fetch_email&email_id={mid}&sid_token={token}",
+                timeout=timeout)
+            text = " ".join(_walk_json_strings(full))
+            code = _extract_code_from_text(text)
+            if code:
+                return code
+    except Exception as exc:
+        log.warning(f"fetch code guerrilla: {exc}")
+    return None
+
+
+def _fetch_code_neverla(info: dict[str, str], timeout: float) -> str | None:
+    addr = info.get("address", "")
+    if not addr:
+        return None
+    candidates = [
+        f"https://mail.neverla.web.id/v1/messages?address={addr}",
+        f"https://mail.neverla.web.id/v1/messages/{addr}",
+        f"https://mail.neverla.web.id/v1/inbox/{addr}",
+        f"https://mail.neverla.web.id/v1/emails/{addr}",
+        f"https://mail.neverla.web.id/api/messages?email={addr}",
+        f"https://mail.neverla.web.id/api/inbox/{addr}",
+    ]
+    for url in candidates:
+        try:
+            r = _http_json(url, timeout=timeout)
+            text = " ".join(_walk_json_strings(r))
+            code = _extract_code_from_text(text)
+            if code:
+                log.info(f"neverla code via {url}: {code}")
+                return code
+        except urllib.error.HTTPError:
+            continue
+        except Exception:
+            continue
+    return None
+
+
+def fetch_verification_code(email_info: dict[str, str],
+                            timeout: float = 15.0) -> str | None:
+    provider = email_info.get("provider", "")
+    if "mail.tm" in provider or "mail.gw" in provider:
+        return _fetch_code_mailtm(email_info, timeout)
+    if "guerrilla" in provider:
+        return _fetch_code_guerrilla(email_info, timeout)
+    if "neverla" in provider:
+        return _fetch_code_neverla(email_info, timeout)
+    # try all
+    for fn in (_fetch_code_mailtm, _fetch_code_neverla, _fetch_code_guerrilla):
+        c = fn(email_info, timeout)
+        if c:
+            return c
+    return None
+
+
+def wait_for_code(email_info: dict[str, str],
+                  chat_id: int | None) -> str | None:
+    """Poll inbox API for CODE_WAIT_AUTO_SEC; if not found, ask operator in
+    Telegram and wait up to CODE_WAIT_OPERATOR_SEC."""
+    deadline = time.monotonic() + CODE_WAIT_AUTO_SEC
+    while time.monotonic() < deadline:
+        code = fetch_verification_code(email_info, timeout=8.0)
+        if code:
+            log.info(f"auto code for {email_info['address']}: {code}")
+            return code
+        time.sleep(3.0)
+
+    if chat_id is None or _ACTIVE_BOT is None:
+        return None
+
+    # Manual fallback
+    ev = threading.Event()
+    slot = {"event": ev, "code": None, "chat_id": chat_id}
+    with _pending_lock:
+        _pending_codes[email_info["address"]] = slot
+
+    _send_tg_sync(
+        chat_id,
+        f"📩 <b>رمز التحقق مطلوب</b>\n"
+        f"البريد: <code>{esc(email_info['address'])}</code>\n"
+        f"افتح صندوق البريد، وانسخ الرمز (6 أرقام) وأرسله هنا كرسالة.\n"
+        f"البوت ينتظر {CODE_WAIT_OPERATOR_SEC} ثانية..."
+    )
+
+    try:
+        ev.wait(timeout=CODE_WAIT_OPERATOR_SEC)
+    finally:
+        with _pending_lock:
+            _pending_codes.pop(email_info["address"], None)
+    return slot["code"]
+
+
+# ==========================================================================
+# JS helpers
 # ==========================================================================
 
 JS_HELPERS = r"""
@@ -380,7 +600,42 @@ window.__fb.fillByType = function(typeAttr, value) {
     return 'ok_type:' + typeAttr;
 };
 
-// ---- Custom dropdown / combobox engine ----
+window.__fb.fillCode = function(code) {
+    const inputs = window.__fb.inputs();
+    let target = null;
+    for (const el of inputs) {
+        const info = window.__fb.info(el);
+        if (info.indexOf('code') !== -1 || info.indexOf('رمز') !== -1
+            || el.inputMode === 'numeric' || el.maxLength === 6) {
+            target = el;
+            break;
+        }
+    }
+    if (!target && inputs.length > 0) target = inputs[0];
+    if (!target) return 'no_input';
+    window.__fb.setValue(target, code);
+    return 'ok:' + window.__fb.info(target).slice(0, 40);
+};
+
+window.__fb.clickContinue = function() {
+    const candidates = window.__fb.walk('button')
+        .concat(window.__fb.walk('input[type="submit"]'))
+        .concat(window.__fb.walk('[role="button"]'));
+    const prefer = ['continue','confirm','verify','next','submit',
+                    'متابعة','تأكيد','تحقق'];
+    for (const el of candidates) {
+        if (!window.__fb.visible(el)) continue;
+        const text = ((el.textContent || '') + ' '
+            + (el.getAttribute('aria-label') || '') + ' '
+            + (el.value || '')).toLowerCase();
+        if (prefer.some(w => text.indexOf(w) !== -1)) {
+            el.scrollIntoView({block: 'center'});
+            window.__fb.clickReal(el);
+            return 'ok:' + text.trim().slice(0, 40);
+        }
+    }
+    return 'not_found';
+};
 
 window.__fb.dropdownTriggers = function() {
     const all = window.__fb.walk('*');
@@ -393,7 +648,6 @@ window.__fb.dropdownTriggers = function() {
         if (['script','style','html','body','input','textarea','label'].includes(tag)) continue;
         const own = window.__fb.norm(el.textContent || '');
         if (own.length === 0 || own.length > 60) continue;
-        // Check if it's a leaf-ish trigger: children don't repeat same text
         let childHasText = false;
         for (const c of el.children) {
             if (window.__fb.norm(c.textContent || '') === own) {
@@ -402,42 +656,28 @@ window.__fb.dropdownTriggers = function() {
             }
         }
         if (childHasText) continue;
-
         const role = (el.getAttribute('role') || '').toLowerCase();
         const haspop = (el.getAttribute('aria-haspopup') || '').toLowerCase();
         const expanded = el.getAttribute('aria-expanded');
         const aria = window.__fb.norm(el.getAttribute('aria-label') || '');
         const ph = window.__fb.norm(el.getAttribute('placeholder') || '');
-        const cursor = '';
         let isPointer = false;
         try {
             const cs = getComputedStyle(el);
             isPointer = cs.cursor === 'pointer';
         } catch (e) {}
-
         const looksLikeTrigger = (
-            tag === 'select' ||
-            role === 'combobox' ||
-            haspop === 'listbox' ||
-            haspop === 'true' ||
-            expanded !== null ||
-            el.hasAttribute('tabindex') ||
-            isPointer ||
-            tag === 'button'
+            tag === 'select' || role === 'combobox' ||
+            haspop === 'listbox' || haspop === 'true' ||
+            expanded !== null || el.hasAttribute('tabindex') ||
+            isPointer || tag === 'button'
         );
         if (!looksLikeTrigger) continue;
-
         seen.add(el);
         const r = el.getBoundingClientRect();
         triggers.push({
-            el: el,
-            text: own,
-            aria: aria,
-            ph: ph,
-            role: role,
-            tag: tag,
-            w: Math.round(r.width),
-            h: Math.round(r.height),
+            el: el, text: own, aria: aria, ph: ph, role: role,
+            tag: tag, w: Math.round(r.width), h: Math.round(r.height),
             top: Math.round(r.top)
         });
     }
@@ -448,29 +688,19 @@ window.__fb.openDropdown = function(keywords, excludeTexts) {
     const kws = keywords.map(k => window.__fb.norm(k));
     const excl = (excludeTexts || []).map(k => window.__fb.norm(k));
     const triggers = window.__fb.dropdownTriggers();
-
-    // Prefer exact match on text or aria, then contains
     let best = null;
     for (const t of triggers) {
         const full = (t.text + ' ' + t.aria + ' ' + t.ph).trim();
-        if (excl.some(e => e && full.indexOf(e) !== -1 && !kws.some(k => full === k))) {
-            continue;
-        }
+        if (excl.some(e => e && full.indexOf(e) !== -1 && !kws.some(k => full === k))) continue;
         for (const kw of kws) {
-            if (t.text === kw || t.aria === kw) {
-                best = t;
-                break;
-            }
+            if (t.text === kw || t.aria === kw) { best = t; break; }
         }
         if (best) break;
     }
     if (!best) {
         for (const t of triggers) {
             const full = (t.text + ' ' + t.aria + ' ' + t.ph).trim();
-            if (kws.some(kw => full.indexOf(kw) !== -1)) {
-                best = t;
-                break;
-            }
+            if (kws.some(kw => full.indexOf(kw) !== -1)) { best = t; break; }
         }
     }
     if (!best) {
@@ -493,7 +723,6 @@ window.__fb.visibleOptions = function() {
         if (!window.__fb.visible(el, true)) return;
         const t = window.__fb.norm(el.textContent || '');
         if (!t || t.length > 60) return;
-        // Must have no child with same text
         for (const c of el.children) {
             if (window.__fb.norm(c.textContent || '') === t) return;
         }
@@ -501,19 +730,14 @@ window.__fb.visibleOptions = function() {
         seen.add(el);
         out.push({el: el, text: t, source: source});
     };
-
-    // 1. role=option
     for (const el of window.__fb.walk("[role='option']")) push(el, 'role_option');
-    // 2. inside role=listbox / menu
     for (const el of window.__fb.walk("[role='listbox'] *, [role='menu'] *")) {
         if (window.__fb.visible(el, true)) {
             const t = window.__fb.norm(el.textContent || '');
             if (t && t.length <= 40) push(el, 'listbox');
         }
     }
-    // 3. li items
     for (const el of window.__fb.walk("li")) push(el, 'li');
-    // 4. div/span with pointer cursor and short text in fixed/absolute portal
     for (const el of window.__fb.walk("div, span")) {
         if (!window.__fb.visible(el, true)) continue;
         try {
@@ -530,15 +754,12 @@ window.__fb.pickOpenOption = function(values, texts, containsMode) {
     const vals = (values || []).map(v => window.__fb.norm(String(v)));
     const txts = (texts || []).map(v => window.__fb.norm(String(v)));
     const opts = window.__fb.visibleOptions();
-
-    // Exact match first
     for (const o of opts) {
         if (vals.includes(o.text) || txts.includes(o.text)) {
             window.__fb.clickReal(o.el);
             return JSON.stringify({ok: true, matched: o.text, via: o.source});
         }
     }
-    // StartsWith / includes
     for (const o of opts) {
         for (const v of vals.concat(txts)) {
             if (v && (o.text.startsWith(v) || o.text.indexOf(v) !== -1)) {
@@ -546,10 +767,6 @@ window.__fb.pickOpenOption = function(values, texts, containsMode) {
                 return JSON.stringify({ok: true, matched: o.text, via: o.source, partial: true});
             }
         }
-    }
-    if (containsMode) {
-        return JSON.stringify({ok: false, reason: 'no_match',
-            sample: opts.slice(0, 15).map(o => o.text)});
     }
     return JSON.stringify({ok: false, reason: 'no_match',
         sample: opts.slice(0, 15).map(o => o.text)});
@@ -622,11 +839,6 @@ window.__fb.formReady = function() {
     return window.__fb.inputs().length;
 };
 
-window.__fb.visibleText = function() {
-    return (document.body && document.body.innerText)
-        ? document.body.innerText.slice(0, 3000) : '';
-};
-
 window.__fb.dismissPopups = function() {
     const labels = ['allow all cookies','accept all',
                     'only allow essential cookies',
@@ -652,16 +864,6 @@ window.__fb.dumpInputs = function() {
             + `name="${e.name}" id="${e.id}" parent="${pt}"`;
     });
 };
-
-window.__fb.checkGenderError = function() {
-    const t = window.__fb.visibleText().toLowerCase();
-    return t.indexOf('please choose a gender') !== -1;
-};
-
-window.__fb.readDropdowns = function() {
-    const triggers = window.__fb.dropdownTriggers();
-    return triggers.slice(0, 10).map(t => `"${t.text}" aria="${t.aria}"`);
-};
 """
 
 
@@ -684,7 +886,12 @@ def _js(driver, script: str, *args) -> Any:
 
 
 def _visible_text(driver) -> str:
-    return (_js(driver, "return window.__fb.visibleText()") or "").lower()
+    try:
+        return (driver.execute_script(
+            "return document.body ? (document.body.innerText || '') : ''"
+        ) or "").lower()
+    except Exception:
+        return ""
 
 
 def _is_captcha(driver) -> bool:
@@ -699,6 +906,26 @@ def _is_captcha(driver) -> bool:
             "please confirm your identity"))
     except Exception:
         return False
+
+
+def _check_c_user_cookie(driver) -> str | None:
+    try:
+        for c in driver.get_cookies():
+            if c.get("name") == "c_user" and c.get("value"):
+                return str(c["value"])
+    except Exception:
+        pass
+    return None
+
+
+def _wait_for_c_user(driver, timeout: float = 6.0) -> str | None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        v = _check_c_user_cookie(driver)
+        if v:
+            return v
+        time.sleep(0.5)
+    return None
 
 
 def build_firefox(config: Config) -> webdriver.Firefox:
@@ -763,7 +990,6 @@ def _wait_form_ready(driver, timeout: float = 25.0) -> tuple[bool, str]:
 def _open_and_pick(driver, trigger_keywords: list[str],
                    option_values: list[str], option_texts: list[str],
                    exclude_texts: list[str] | None = None) -> tuple[bool, str]:
-    """Click a custom dropdown trigger, wait for options, pick one."""
     res_raw = _js(driver, "return window.__fb.openDropdown(arguments[0], arguments[1])",
                   trigger_keywords, exclude_texts or [])
     try:
@@ -772,7 +998,7 @@ def _open_and_pick(driver, trigger_keywords: list[str],
         res = {"ok": False, "reason": "bad_json", "raw": str(res_raw)[:100]}
 
     if not res.get("ok"):
-        return (False, f"open_fail:{res.get('reason')} {res.get('triggers','')[:150]}")
+        return (False, f"open_fail:{res.get('reason')} {str(res.get('triggers',''))[:150]}")
 
     clicked = res.get("clicked", "?")
     time.sleep(0.35)
@@ -797,17 +1023,14 @@ def _open_and_pick(driver, trigger_keywords: list[str],
 
 def _fill_birthday(driver, identity: dict) -> tuple[bool, str]:
     _inject_js(driver)
-    # 1. Native <select> if present
     nat_raw = _js(driver,
                   "return window.__fb.nativeSelectBirthday(arguments[0], arguments[1], arguments[2])",
                   identity["birth_month"], identity["birth_day"], identity["birth_year"])
     if nat_raw and str(nat_raw).startswith("native m="):
-        # Check if it actually selected all three
         if "m=x" not in str(nat_raw) and "d=x" not in str(nat_raw) and "y=x" not in str(nat_raw):
             log.info(f"birthday (native): {nat_raw}")
             return (True, str(nat_raw))
 
-    # 2. Custom comboboxes: Month → Day → Year
     months = ["January","February","March","April","May","June",
               "July","August","September","October","November","December"]
     m = identity["birth_month"]
@@ -817,36 +1040,25 @@ def _fill_birthday(driver, identity: dict) -> tuple[bool, str]:
     m_abbr = m_name[:3]
 
     ok_m, why_m = _open_and_pick(
-        driver,
-        ["month", "birthday month", "mm"],
+        driver, ["month", "birthday month", "mm"],
         [str(m), f"{m:02d}", m_name.lower(), m_abbr.lower()],
-        [m_name, m_abbr, str(m)],
-        exclude_texts=["birthday"],
-    )
+        [m_name, m_abbr, str(m)], exclude_texts=["birthday"])
     log.info(f"birthday month: {ok_m} ({why_m})")
     if not ok_m:
         return (False, f"month:{why_m}")
     time.sleep(random.uniform(0.3, 0.5))
 
     ok_d, why_d = _open_and_pick(
-        driver,
-        ["day", "birthday day", "dd"],
-        [str(d), f"{d:02d}"],
-        [str(d)],
-        exclude_texts=["birthday"],
-    )
+        driver, ["day", "birthday day", "dd"],
+        [str(d), f"{d:02d}"], [str(d)], exclude_texts=["birthday"])
     log.info(f"birthday day: {ok_d} ({why_d})")
     if not ok_d:
         return (False, f"day:{why_d}")
     time.sleep(random.uniform(0.3, 0.5))
 
     ok_y, why_y = _open_and_pick(
-        driver,
-        ["year", "birthday year", "yyyy"],
-        [str(y)],
-        [str(y)],
-        exclude_texts=["birthday"],
-    )
+        driver, ["year", "birthday year", "yyyy"],
+        [str(y)], [str(y)], exclude_texts=["birthday"])
     log.info(f"birthday year: {ok_y} ({why_y})")
     if not ok_y:
         return (False, f"year:{why_y}")
@@ -857,8 +1069,6 @@ def _fill_birthday(driver, identity: dict) -> tuple[bool, str]:
 def _fill_gender(driver, identity: dict) -> tuple[bool, str]:
     _inject_js(driver)
     male = identity["gender"] == "male"
-
-    # Old radio first
     rv = "1" if male else "2"
     res = _js(driver,
               "for (const r of window.__fb.walk(\"input[name='sex'][value='\" + arguments[0] + \"']\")) {"
@@ -872,46 +1082,22 @@ def _fill_gender(driver, identity: dict) -> tuple[bool, str]:
     texts = ["Male", "Man"] if male else ["Female", "Woman"]
 
     ok_g, why_g = _open_and_pick(
-        driver,
-        ["select your gender", "gender"],
-        values,
-        texts,
-        exclude_texts=[],
-    )
+        driver, ["select your gender", "gender"],
+        values, texts, exclude_texts=[])
     log.info(f"gender pick: {ok_g} ({why_g})")
     if not ok_g:
         return (False, why_g)
-
     time.sleep(random.uniform(0.4, 0.7))
-    # Verify error message is gone
-    if _js(driver, "return window.__fb.checkGenderError()"):
-        # Retry once if error still shown
-        time.sleep(0.5)
-        ok2, why2 = _open_and_pick(
-            driver,
-            ["select your gender", "gender"],
-            values, texts,
-        )
-        log.info(f"gender retry: {ok2} ({why2})")
-        if not ok2:
-            return (False, f"error_persists:{why2}")
-        time.sleep(0.4)
-        if _js(driver, "return window.__fb.checkGenderError()"):
-            return (False, "error_persists")
     return (True, why_g)
 
 
 def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
     _inject_js(driver)
-
     dump = _js(driver, "return window.__fb.dumpInputs()") or []
     log.info("visible inputs:")
     for line in dump:
         log.info(f"  {line}")
-    dd = _js(driver, "return window.__fb.readDropdowns()") or []
-    log.info(f"visible dropdown triggers: {dd}")
 
-    # First name
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
             ["first name", "firstname", "given name", "الاسم الأول", "الاسم"],
@@ -921,7 +1107,6 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
         return (False, f"first_name:{r}")
     time.sleep(random.uniform(0.3, 0.6))
 
-    # Last name
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
             ["last name", "lastname", "surname", "family name",
@@ -932,19 +1117,16 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
         return (False, f"last_name:{r}")
     time.sleep(random.uniform(0.3, 0.6))
 
-    # Birthday — native selects OR custom comboboxes
     ok, why = _fill_birthday(driver, identity)
     if not ok:
         return (False, f"birthday:{why}")
     time.sleep(random.uniform(0.3, 0.6))
 
-    # Gender — radio OR custom combobox
     ok, why = _fill_gender(driver, identity)
     if not ok:
         return (False, f"gender:{why}")
     time.sleep(random.uniform(0.3, 0.6))
 
-    # Email
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
             ["mobile number", "email", "reg_email", "phone", "contact",
@@ -960,16 +1142,13 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
             return (False, f"email:{r}")
     time.sleep(random.uniform(0.3, 0.6))
 
-    # Confirm email (optional)
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], null)",
             ["re-enter email", "confirm email", "re-enter",
-             "reg_email_confirmation"],
-            email)
+             "reg_email_confirmation"], email)
     log.info(f"fill confirm (optional): {r}")
     time.sleep(random.uniform(0.2, 0.4))
 
-    # Password
     r = _js(driver,
             "return window.__fb.fillByType(arguments[0], arguments[1])",
             "password", identity["password"])
@@ -1001,7 +1180,100 @@ def _wait_outcome(driver, orig_url: str, orig_body: str, timeout: float = 20.0) 
             return
 
 
-def create_account(config: Config) -> dict[str, Any]:
+def _wait_page_loaded(driver, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if driver.execute_script("return document.readyState") == "complete":
+                return
+        except Exception:
+            pass
+        time.sleep(0.3)
+
+
+VERIFY_PHRASES = (
+    "confirm your account", "confirm your email", "we sent a code",
+    "enter the code", "verify your email", "check your email",
+    "6-digit code", "we sent a code to", "enter the 6-digit",
+)
+
+REJECT_PHRASES = (
+    "couldn't create an account", "couldn't create your account",
+    "couldn’t create an account", "couldn’t create your account",
+    "we can't create an account", "we can't create your account",
+    "unable to create an account", "unable to create your account",
+    "sorry, something went wrong", "an error occurred, please try again",
+    "this email is not allowed",
+)
+
+
+def _handle_confirm_page(driver, email_info: dict[str, str],
+                         chat_id: int | None,
+                         result: dict[str, Any]) -> bool:
+    """We're on the Confirm your account page. Fetch/ask for code, fill,
+    click Continue. Returns True if resolved (moved on), False otherwise."""
+    body = _visible_text(driver)
+    log.info(f"confirm-page detected. email={email_info['address']}")
+
+    code = wait_for_code(email_info, chat_id)
+    if not code:
+        log.warning(f"no code obtained for {email_info['address']}")
+        return False
+
+    log.info(f"filling code {code} for {email_info['address']}")
+    _inject_js(driver)
+    r = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
+    log.info(f"fillCode: {r}")
+    if not str(r).startswith("ok"):
+        return False
+    time.sleep(random.uniform(0.6, 1.2))
+
+    r2 = _js(driver, "return window.__fb.clickContinue()")
+    log.info(f"clickContinue: {r2}")
+    if not str(r2).startswith("ok"):
+        return False
+
+    time.sleep(6.0)
+    _wait_page_loaded(driver, timeout=10.0)
+    cur_url = driver.current_url
+    cur_body = _visible_text(driver)
+    log.info(f"post-code url={cur_url[:120]}")
+    log.info(f"post-code body[:400]={cur_body[:400]!r}")
+
+    if _is_captcha(driver):
+        result["status"] = "failed"
+        result["reason"] = "captcha_after_code"
+        result["url"] = cur_url
+        return True
+
+    c_user = _wait_for_c_user(driver, timeout=6.0)
+    if c_user:
+        result["c_user"] = c_user
+        result["status"] = "created"
+        result["url"] = cur_url
+        return True
+
+    # If still on confirm page, code was wrong or there's another step
+    if any(p in cur_body for p in VERIFY_PHRASES):
+        result["status"] = "failed"
+        result["reason"] = "code_rejected_or_another_step"
+        result["url"] = cur_url
+        return True
+
+    if "checkpoint" in cur_url.lower():
+        result["status"] = "failed"
+        result["reason"] = "checkpoint"
+        result["url"] = cur_url
+        return True
+
+    # Some other page — ambiguous
+    result["status"] = "pending"
+    result["reason"] = "post_code_unknown"
+    result["url"] = cur_url
+    return True
+
+
+def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]:
     email_info = create_email()
     if not email_info:
         return {"status": "failed", "reason": "no_email"}
@@ -1056,39 +1328,53 @@ def create_account(config: Config) -> dict[str, Any]:
             return result
 
         _wait_outcome(driver, orig_url, orig_body, timeout=20.0)
-        time.sleep(2.5)
+        _wait_page_loaded(driver, timeout=10.0)
+        time.sleep(2.0)
+
+        cur_url = driver.current_url
+        body_low = _visible_text(driver)
+        log.info(f"create: post-submit url={cur_url[:120]}")
+        log.info(f"create: post-submit body[:400]={body_low[:400]!r}")
 
         if _is_captcha(driver):
             result["status"] = "failed"
             result["reason"] = "captcha_after_submit"
+            result["url"] = cur_url
             return result
 
-        if "checkpoint" in driver.current_url.lower():
+        if "checkpoint" in cur_url.lower():
             result["status"] = "failed"
             result["reason"] = "checkpoint"
+            result["url"] = cur_url
             return result
 
-        body_low = _visible_text(driver)
-        if any(p in body_low for p in (
-            "welcome to facebook", "you're all set", "confirm your email",
-            "we sent a code", "enter the code", "verify your email",
-            "check your email", "confirm your account", "6-digit code",
-            "we sent a code to")):
+        # Confirm-your-account page?
+        if any(p in body_low for p in VERIFY_PHRASES):
+            # Try to auto/manual confirm
+            if _handle_confirm_page(driver, email_info, chat_id, result):
+                return result
             result["status"] = "pending"
             result["reason"] = "email_verification_required"
-            result["url"] = driver.current_url
+            result["url"] = cur_url
             return result
 
-        if any(p in body_low for p in (
-            "couldn't create", "couldn’t create", "try again",
-            "something went wrong", "an error occurred")):
+        c_user = _wait_for_c_user(driver, timeout=6.0)
+        if c_user:
+            result["c_user"] = c_user
+            result["status"] = "created"
+            result["url"] = cur_url
+            return result
+
+        if any(p in body_low for p in REJECT_PHRASES):
+            log.info(f"create: rejection body[:400]={body_low[:400]!r}")
             result["status"] = "failed"
             result["reason"] = "fb_rejected"
+            result["url"] = cur_url
             return result
 
         result["status"] = "pending"
         result["reason"] = "unknown_state"
-        result["url"] = driver.current_url
+        result["url"] = cur_url
         return result
 
     except WebDriverException as exc:
@@ -1102,7 +1388,8 @@ def create_account(config: Config) -> dict[str, Any]:
     finally:
         log.info(f"create: done {email_info['address']} "
                  f"status={result.get('status')} "
-                 f"reason={result.get('reason', '')}")
+                 f"reason={result.get('reason', '')} "
+                 f"c_user={result.get('c_user', '')}")
         if driver:
             try:
                 driver.quit()
@@ -1159,12 +1446,18 @@ def _fmt(r: dict) -> str:
     pw = str(r.get("fb_password", "?"))[:10]
     epw = str(r.get("email_password", "") or "")
     prov = esc(r.get("email_provider", "?"))
+    cu = str(r.get("c_user", "") or "")
+
     if st == "created":
         line = f"  ✅ <code>{email}</code> / pw <code>{esc(pw)}...</code>"
+        if cu:
+            line += f" / c_user <code>{esc(cu)}</code>"
     elif st == "pending":
         reason = esc(r.get("reason", "?"))
         line = (f"  ⏳ <code>{email}</code> / pw <code>{esc(pw)}...</code> "
                 f"({reason})")
+        if cu:
+            line += f" / c_user <code>{esc(cu)}</code>"
     else:
         return f"  ❌ {esc(r.get('reason', 'unknown'))}"
     if epw:
@@ -1195,7 +1488,8 @@ async def _final(job: Job) -> None:
 async def _run_job(job: Job, n: int, config: Config) -> None:
     loop = asyncio.get_running_loop()
     with ThreadPoolExecutor(max_workers=min(n, DEFAULT_PARALLEL)) as pool:
-        futures = [loop.run_in_executor(pool, create_account, config)
+        futures = [loop.run_in_executor(pool, create_account, config,
+                                        job.chat_id)
                    for _ in range(n)]
         for coro in asyncio.as_completed(futures):
             if job.cancelled:
@@ -1289,7 +1583,8 @@ HELP = (
     "<code>/testtor</code> — tor exit IP\n"
     "<code>/help</code> — this message\n"
     "\n"
-    "<b>Email:</b> neverla → mail.tm → mail.gw → guerrilla"
+    "إذا ظهرت صفحة <b>Confirm your account</b> ولا يُقرأ الكود تلقائياً، "
+    "البوت يطلب منك الرمز في تلغرام — أرسله كرسالة (6 أرقام) وسيُدخل تلقائياً."
 )
 
 
@@ -1384,12 +1679,16 @@ async def cmd_stop(m: Message):
         await m.answer("no active job")
         return
     _active_job.cancelled = True
+    # also release any pending code waits so threads can exit
+    with _pending_lock:
+        for slot in _pending_codes.values():
+            slot["event"].set()
     await m.answer("🛑 stopping...")
 
 
 @router.message(Command("create"))
 async def cmd_create(m: Message):
-    global _active_job
+    global _active_job, _ACTIVE_CHAT_ID
     if _active_job is not None:
         await m.answer("⏳ job running. <code>/stop</code> first.",
                        parse_mode=ParseMode.HTML)
@@ -1418,6 +1717,7 @@ async def cmd_create(m: Message):
     st = await m.answer(
         f"🚀 creating <b>{n}</b> account(s)...",
         parse_mode=ParseMode.HTML)
+    _ACTIVE_CHAT_ID = m.chat.id
     job = Job(chat_id=m.chat.id, total=n, status_message=st)
     _active_job = job
     try:
@@ -1432,23 +1732,60 @@ async def cmd_create(m: Message):
         _active_job = None
 
 
+@router.message(Command("code"))
+async def cmd_code(m: Message):
+    """Explicit form: /code EMAIL CODE"""
+    parts = (m.text or "").split(maxsplit=2)
+    if len(parts) < 3:
+        await m.answer("usage: <code>/code EMAIL CODE</code>",
+                       parse_mode=ParseMode.HTML)
+        return
+    email, code = parts[1].strip(), parts[2].strip()
+    with _pending_lock:
+        slot = _pending_codes.get(email)
+    if not slot:
+        await m.answer(f"no pending request for <code>{esc(email)}</code>",
+                       parse_mode=ParseMode.HTML)
+        return
+    slot["code"] = code
+    slot["event"].set()
+    await m.answer(f"✅ code set for <code>{esc(email)}</code>",
+                   parse_mode=ParseMode.HTML)
+
+
 @router.message(F.text)
 async def on_text(m: Message):
     t = (m.text or "").strip()
     if not t or t.startswith("/"):
+        return
+    # If there is a pending code request and text looks like a code — deliver
+    if re.fullmatch(r"[A-Za-z0-9]{4,8}", t) and _pending_codes:
+        with _pending_lock:
+            # match to the most recently added pending request
+            email = list(_pending_codes.keys())[-1]
+            slot = _pending_codes[email]
+            slot["code"] = t
+            slot["event"].set()
+        await m.answer(
+            f"✅ code <code>{esc(t)}</code> received for "
+            f"<code>{esc(email)}</code>, continuing...",
+            parse_mode=ParseMode.HTML)
         return
     await m.answer("use <code>/create N</code> or <code>/help</code>.",
                    parse_mode=ParseMode.HTML)
 
 
 async def main() -> int:
+    global _MAIN_LOOP, _ACTIVE_BOT
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token and len(sys.argv) > 1:
         token = sys.argv[1]
     if not token:
         print("TELEGRAM_BOT_TOKEN required", file=sys.stderr)
         return 2
+    _MAIN_LOOP = asyncio.get_running_loop()
     bot = Bot(token=token)
+    _ACTIVE_BOT = bot
     dp = Dispatcher()
     dp.message.outer_middleware(
         OperatorMW(os.environ.get("OPERATOR_CHAT_ID")))
