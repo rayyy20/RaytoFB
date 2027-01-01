@@ -6,17 +6,24 @@ Prerequisites:
     * Python 3.10+
     * Tor running on SOCKS5 127.0.0.1:9050 (system tor) OR
       127.0.0.1:9150 (Tor Browser's embedded tor)
-    * Firefox installed (firefox-esr on Debian/Ubuntu)
+    * Firefox installed (Selenium Manager auto-fetches geckodriver)
     * curl available for /testtor
-    * On headless hosts (VPS/Codespaces), xvfb is not strictly required —
-      the bot auto-detects missing DISPLAY and runs Firefox headless
 
 Install:
     pip install -r requirements.txt
 
-Run:
+Run (PowerShell):
+    $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
+    $env:OPERATOR_CHAT_ID="123456789"
+    $env:HEADLESS="no"
+    $env:TOR_PORT="9150"
+    python fb_creator_bot.py
+
+Run (bash/zsh):
     export TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
-    export OPERATOR_CHAT_ID="987654321"       # optional
+    export OPERATOR_CHAT_ID="123456789"
+    export HEADLESS="no"
+    export TOR_PORT="9150"
     python3 fb_creator_bot.py
 
 Commands:
@@ -30,16 +37,9 @@ Commands:
     /setheadless on|off|auto
     /testtor         — verify tor connection + exit IP
     /help            — full help
-
-Per account flow:
-    1. mail.tm → temp email inbox
-    2. Random Algerian identity (name, phone, password, birthday)
-    3. Firefox via Tor SOCKS5 → facebook.com/reg/
-    4. Fill form (firstname, lastname, email, password, DOB, gender)
-    5. Submit
-    6. Classify outcome: created / pending / failed (with reason)
 """
 import asyncio
+import html
 import json
 import logging
 import os
@@ -109,6 +109,11 @@ _config = Config(
     firefox_binary=os.environ.get("FIREFOX_BINARY"),
 )
 _config.detect_headless()
+
+
+def esc(value: Any) -> str:
+    """HTML-escape any dynamic value before embedding in a message."""
+    return html.escape(str(value))
 
 
 # ==========================================================================
@@ -428,11 +433,11 @@ _active_job: Job | None = None
 
 def _job_summary(job: Job) -> str:
     return (
-        f"🚀 *creating accounts*\n\n"
-        f"progress: *{job.completed}* / *{job.total}*\n"
-        f"✅ created: *{job.succeeded}*\n"
-        f"⏳ pending: *{job.pending}*\n"
-        f"❌ failed: *{job.failed}*"
+        f"🚀 <b>creating accounts</b>\n\n"
+        f"progress: <b>{job.completed}</b> / <b>{job.total}</b>\n"
+        f"✅ created: <b>{job.succeeded}</b>\n"
+        f"⏳ pending: <b>{job.pending}</b>\n"
+        f"❌ failed: <b>{job.failed}</b>"
     )
 
 
@@ -444,7 +449,7 @@ async def _update_status(job: Job, force: bool = False) -> None:
         return
     try:
         await job.status_message.edit_text(_job_summary(job),
-                                            parse_mode=ParseMode.MARKDOWN)
+                                            parse_mode=ParseMode.HTML)
         job.last_edit = now
     except Exception:
         pass
@@ -454,32 +459,32 @@ async def _final_report(job: Job) -> None:
     if job.status_message is None:
         return
     lines = [
-        "✅ *job complete*",
+        "✅ <b>job complete</b>",
         "",
         f"total: {job.total}",
-        f"✅ created: *{job.succeeded}*",
-        f"⏳ pending: *{job.pending}*",
-        f"❌ failed: *{job.failed}*",
+        f"✅ created: <b>{job.succeeded}</b>",
+        f"⏳ pending: <b>{job.pending}</b>",
+        f"❌ failed: <b>{job.failed}</b>",
     ]
     if job.results:
         lines.append("")
-        lines.append("*samples (first 5):*")
+        lines.append("<b>samples (first 5):</b>")
         for r in job.results[:5]:
             st = r.get("status", "?")
+            email = esc(r.get("email", "?"))
+            pw = esc(str(r.get("fb_password", "?"))[:10])
             if st == "created":
-                lines.append(
-                    f"  ✅ `{r['email']}` / pw `{r['fb_password'][:10]}...`"
-                )
+                lines.append(f"  ✅ <code>{email}</code> / pw <code>{pw}...</code>")
             elif st == "pending":
-                lines.append(
-                    f"  ⏳ `{r['email']}` / pw `{r['fb_password'][:10]}...` "
-                    f"({r.get('reason', '?')})"
-                )
+                reason = esc(r.get("reason", "?"))
+                lines.append(f"  ⏳ <code>{email}</code> / pw "
+                             f"<code>{pw}...</code> ({reason})")
             else:
-                lines.append(f"  ❌ {r.get('reason', 'unknown')}")
+                reason = esc(r.get("reason", "unknown"))
+                lines.append(f"  ❌ {reason}")
     try:
         await job.status_message.edit_text("\n".join(lines),
-                                            parse_mode=ParseMode.MARKDOWN)
+                                            parse_mode=ParseMode.HTML)
     except Exception:
         pass
 
@@ -534,11 +539,12 @@ def _tor_check_port(port: int) -> None:
 
 
 def _tor_test(port: int) -> str:
-    """Verify Tor by curling check.torproject.org through it."""
+    """Verify Tor by curling check.torproject.org through it. Returns HTML."""
     try:
         _tor_check_port(port)
     except OSError as exc:
-        return f"❌ tor port `{port}` not reachable: {exc}"
+        return (f"❌ tor port <code>{port}</code> not reachable: "
+                f"{esc(exc)}")
 
     try:
         result = subprocess.run(
@@ -548,19 +554,20 @@ def _tor_test(port: int) -> str:
             capture_output=True, text=True, timeout=20,
         )
         if result.returncode != 0:
-            return f"❌ curl failed: {result.stderr.strip()[:200]}"
+            return f"❌ curl failed: {esc(result.stderr.strip()[:200])}"
         data = json.loads(result.stdout)
+        ip = esc(data.get("IP", "?"))
         if data.get("IsTor"):
-            return f"✅ tor is active. exit IP: `{data.get('IP', '?')}`"
-        return f"⚠️ proxy works but not Tor. IP: `{data.get('IP', '?')}`"
+            return f"✅ tor is active. exit IP: <code>{ip}</code>"
+        return f"⚠️ proxy works but not Tor. IP: <code>{ip}</code>"
     except subprocess.TimeoutExpired:
         return "❌ curl timed out"
     except json.JSONDecodeError:
-        return f"❌ non-json response: {result.stdout[:100]}"
+        return f"❌ non-json response: {esc(result.stdout[:100])}"
     except FileNotFoundError:
         return "❌ curl not installed (apt install curl)"
     except Exception as exc:
-        return f"❌ tor check failed: {exc}"
+        return f"❌ tor check failed: {esc(exc)}"
 
 
 # ==========================================================================
@@ -584,28 +591,29 @@ class OperatorMiddleware(BaseMiddleware):
 
 
 HELP = (
-    "*fb_creator_bot* — creates Facebook accounts via Tor + Selenium.\n"
+    "<b>FB Creator Bot</b> — creates Facebook accounts via Tor + Selenium.\n"
     "\n"
-    "*Commands:*\n"
-    "`/start` — begin\n"
-    "`/create N` — create N accounts (1..10) in parallel\n"
-    "`/status` — current job\n"
-    "`/stop` — cancel running job\n"
-    "`/config` — show config\n"
-    "`/settor N` — change tor SOCKS5 port (default 9050)\n"
-    "`/setfirefox PATH` — set Firefox binary path\n"
-    "`/setheadless on|off|auto` — toggle headless\n"
-    "`/testtor` — verify Tor connection + exit IP\n"
-    "`/help` — this list\n"
+    "<b>Commands:</b>\n"
+    "<code>/start</code> — begin\n"
+    "<code>/create N</code> — create N accounts (1..10) in parallel\n"
+    "<code>/status</code> — current job\n"
+    "<code>/stop</code> — cancel running job\n"
+    "<code>/config</code> — show config\n"
+    "<code>/settor N</code> — change tor SOCKS5 port (default 9050)\n"
+    "<code>/setfirefox PATH</code> — set Firefox binary path\n"
+    "<code>/setheadless on|off|auto</code> — toggle headless\n"
+    "<code>/testtor</code> — verify Tor connection + exit IP\n"
+    "<code>/help</code> — this list\n"
     "\n"
-    "*Prerequisites:*\n"
-    "• Tor running on SOCKS5 127.0.0.1:<tor_port>\n"
-    "  – system: `sudo apt install tor && sudo systemctl start tor`\n"
-    "  – or Tor Browser (uses 9150): `/settor 9150`\n"
-    "• Firefox (`firefox-esr`) — Selenium Manager auto-fetches geckodriver\n"
-    "• curl (for /testtor)\n"
+    "<b>Prerequisites:</b>\n"
+    "• Tor running on SOCKS5 <code>127.0.0.1:&lt;tor_port&gt;</code>\n"
+    "  – system: <code>sudo apt install tor &amp;&amp; "
+    "sudo systemctl start tor</code>\n"
+    "  – or Tor Browser (uses 9150): <code>/settor 9150</code>\n"
+    "• Firefox installed — Selenium Manager auto-fetches geckodriver\n"
+    "• curl (for <code>/testtor</code>)\n"
     "\n"
-    "*Outcomes per account:*\n"
+    "<b>Outcomes per account:</b>\n"
     "• ✅ created — form accepted, no verification wall\n"
     "• ⏳ pending — email/phone verification required\n"
     "• ❌ failed — captcha, checkpoint, or rejection\n"
@@ -614,22 +622,22 @@ HELP = (
 
 @router.message(CommandStart())
 async def cmd_start(message: Message):
-    await message.answer(HELP, parse_mode=ParseMode.MARKDOWN)
+    await message.answer(HELP, parse_mode=ParseMode.HTML)
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message):
-    await message.answer(HELP, parse_mode=ParseMode.MARKDOWN)
+    await message.answer(HELP, parse_mode=ParseMode.HTML)
 
 
 @router.message(Command("config"))
 async def cmd_config(message: Message):
     await message.answer(
-        f"⚙️ *config*\n\n"
-        f"• tor port: `{_config.tor_port}`\n"
-        f"• firefox binary: `{_config.firefox_binary or 'auto'}`\n"
-        f"• headless: `{_config.headless}`",
-        parse_mode=ParseMode.MARKDOWN,
+        f"⚙️ <b>config</b>\n\n"
+        f"• tor port: <code>{_config.tor_port}</code>\n"
+        f"• firefox binary: <code>{esc(_config.firefox_binary or 'auto')}</code>\n"
+        f"• headless: <code>{_config.headless}</code>",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -637,8 +645,8 @@ async def cmd_config(message: Message):
 async def cmd_settor(message: Message):
     parts = (message.text or "").split()
     if len(parts) < 2:
-        await message.answer("usage: `/settor PORT`",
-                              parse_mode=ParseMode.MARKDOWN)
+        await message.answer("usage: <code>/settor PORT</code>",
+                              parse_mode=ParseMode.HTML)
         return
     try:
         port = int(parts[1])
@@ -648,8 +656,8 @@ async def cmd_settor(message: Message):
         await message.answer("invalid port")
         return
     _config.tor_port = port
-    await message.answer(f"tor port → `{port}`",
-                          parse_mode=ParseMode.MARKDOWN)
+    await message.answer(f"tor port → <code>{port}</code>",
+                          parse_mode=ParseMode.HTML)
 
 
 @router.message(Command("setfirefox"))
@@ -658,24 +666,24 @@ async def cmd_setfirefox(message: Message):
     if len(parts) < 2:
         _config.firefox_binary = None
         await message.answer("firefox binary → auto-detect",
-                              parse_mode=ParseMode.MARKDOWN)
+                              parse_mode=ParseMode.HTML)
         return
     path = parts[1].strip()
     if not os.path.isfile(path):
-        await message.answer(f"not a file: `{path}`",
-                              parse_mode=ParseMode.MARKDOWN)
+        await message.answer(f"not a file: <code>{esc(path)}</code>",
+                              parse_mode=ParseMode.HTML)
         return
     _config.firefox_binary = path
-    await message.answer(f"firefox binary → `{path}`",
-                          parse_mode=ParseMode.MARKDOWN)
+    await message.answer(f"firefox binary → <code>{esc(path)}</code>",
+                          parse_mode=ParseMode.HTML)
 
 
 @router.message(Command("setheadless"))
 async def cmd_setheadless(message: Message):
     parts = (message.text or "").split()
     if len(parts) < 2 or parts[1].lower() not in ("on", "off", "auto"):
-        await message.answer("usage: `/setheadless on|off|auto`",
-                              parse_mode=ParseMode.MARKDOWN)
+        await message.answer("usage: <code>/setheadless on|off|auto</code>",
+                              parse_mode=ParseMode.HTML)
         return
     mode = parts[1].lower()
     if mode == "auto":
@@ -684,8 +692,8 @@ async def cmd_setheadless(message: Message):
         _config.headless = True
     else:
         _config.headless = False
-    await message.answer(f"headless → `{_config.headless}`",
-                          parse_mode=ParseMode.MARKDOWN)
+    await message.answer(f"headless → <code>{_config.headless}</code>",
+                          parse_mode=ParseMode.HTML)
 
 
 @router.message(Command("testtor"))
@@ -693,9 +701,9 @@ async def cmd_testtor(message: Message):
     await message.answer("🔍 testing tor...")
     try:
         result = await asyncio.to_thread(_tor_test, _config.tor_port)
-        await message.answer(result, parse_mode=ParseMode.MARKDOWN)
+        await message.answer(result, parse_mode=ParseMode.HTML)
     except Exception as exc:
-        await message.answer(f"❌ {exc}")
+        await message.answer(f"❌ {esc(exc)}")
 
 
 @router.message(Command("status"))
@@ -704,7 +712,7 @@ async def cmd_status(message: Message):
         await message.answer("no active job")
         return
     await message.answer(_job_summary(_active_job),
-                          parse_mode=ParseMode.MARKDOWN)
+                          parse_mode=ParseMode.HTML)
 
 
 @router.message(Command("stop"))
@@ -721,15 +729,16 @@ async def cmd_create(message: Message):
     global _active_job
 
     if _active_job is not None:
-        await message.answer("⏳ a job is already running. `/stop` first.",
-                              parse_mode=ParseMode.MARKDOWN)
+        await message.answer("⏳ a job is already running. "
+                              "<code>/stop</code> first.",
+                              parse_mode=ParseMode.HTML)
         return
 
     parts = (message.text or "").split()
     if len(parts) < 2:
         await message.answer(
-            f"usage: `/create N` (1..{MAX_ACCOUNTS_PER_COMMAND})",
-            parse_mode=ParseMode.MARKDOWN,
+            f"usage: <code>/create N</code> (1..{MAX_ACCOUNTS_PER_COMMAND})",
+            parse_mode=ParseMode.HTML,
         )
         return
 
@@ -746,16 +755,18 @@ async def cmd_create(message: Message):
         await asyncio.to_thread(_tor_check_port, _config.tor_port)
     except OSError as exc:
         await message.answer(
-            f"❌ tor not reachable on `{_config.tor_port}`: {exc}\n\n"
-            f"start tor (`systemctl start tor`) or `/settor 9150` for Tor Browser.",
-            parse_mode=ParseMode.MARKDOWN,
+            f"❌ tor not reachable on <code>{_config.tor_port}</code>: "
+            f"{esc(exc)}\n\n"
+            f"start tor (<code>systemctl start tor</code>) or "
+            f"<code>/settor 9150</code> for Tor Browser.",
+            parse_mode=ParseMode.HTML,
         )
         return
 
     status = await message.answer(
-        f"🚀 creating *{n}* account(s)...\n"
-        f"tor port: `{_config.tor_port}`",
-        parse_mode=ParseMode.MARKDOWN,
+        f"🚀 creating <b>{n}</b> account(s)...\n"
+        f"tor port: <code>{_config.tor_port}</code>",
+        parse_mode=ParseMode.HTML,
     )
 
     job = Job(chat_id=message.chat.id, total=n, status_message=status)
@@ -766,7 +777,7 @@ async def cmd_create(message: Message):
     except Exception as exc:
         log.exception("job failed")
         try:
-            await status.edit_text(f"❌ job failed: {exc}")
+            await status.edit_text(f"❌ job failed: {esc(exc)}")
         except Exception:
             pass
     finally:
@@ -778,8 +789,9 @@ async def on_text(message: Message):
     text = (message.text or "").strip()
     if not text or text.startswith("/"):
         return
-    await message.answer("use `/create N` to start, or `/help`.",
-                          parse_mode=ParseMode.MARKDOWN)
+    await message.answer("use <code>/create N</code> to start, or "
+                          "<code>/help</code>.",
+                          parse_mode=ParseMode.HTML)
 
 
 # ==========================================================================
