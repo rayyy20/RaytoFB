@@ -2,16 +2,13 @@
 """
 fb_creator_bot.py — Telegram bot for creating Facebook/Meta accounts.
 
-Form-filling happens entirely inside JavaScript (Shadow DOM + React safe).
-Input discovery:  attrs → <label for> → bounded parent text → positional.
-Email providers tried in order: neverla → mail.tm → mail.gw → guerrilla.
+Handles the new Meta signup form:
+    * Shadow DOM + React portals
+    * Custom combobox dropdowns for Birthday (Month/Day/Year) and Gender
+    * Native <select> fallback for older form
+    * React-compatible input filling via native value setter + events
 
-Run (PowerShell):
-    $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
-    $env:OPERATOR_CHAT_ID="123456789"
-    $env:HEADLESS="no"
-    $env:TOR_PORT="9150"
-    python fb_creator_bot.py
+Email providers (in order): neverla → mail.tm → mail.gw → guerrilla
 """
 import asyncio
 import html
@@ -133,7 +130,7 @@ def gen_identity() -> dict[str, Any]:
 
 
 # ==========================================================================
-# Email: neverla → mail.tm → mail.gw → guerrilla
+# Temp email: neverla → mail.tm → mail.gw → guerrilla
 # ==========================================================================
 
 def _http_json(url: str, *, method: str = "GET",
@@ -230,14 +227,14 @@ def create_email() -> dict[str, str] | None:
 
 
 # ==========================================================================
-# JS helpers — all interaction happens inside the browser
+# JS helpers — Shadow DOM + React portals + combobox dropdowns
 # ==========================================================================
 
 JS_HELPERS = r"""
 window.__fb = window.__fb || {};
 
 window.__fb.norm = function(s) {
-    return (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return (s || '').replace(/[\s\u00A0]+/g, ' ').trim().toLowerCase();
 };
 
 window.__fb.walk = function(selector) {
@@ -260,14 +257,31 @@ window.__fb.walk = function(selector) {
     return out;
 };
 
-window.__fb.visible = function(el) {
+window.__fb.visible = function(el, allowOpacity) {
     try {
         const r = el.getBoundingClientRect();
         const s = getComputedStyle(el);
-        return r.width > 0 && r.height > 0
-            && s.visibility !== 'hidden' && s.display !== 'none'
-            && s.opacity !== '0';
+        if (r.width <= 0 || r.height <= 0) return false;
+        if (s.visibility === 'hidden' || s.display === 'none') return false;
+        if (!allowOpacity && s.opacity === '0') return false;
+        return true;
     } catch (e) { return false; }
+};
+
+window.__fb.clickReal = function(el) {
+    try { el.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
+    try { el.focus(); } catch (e) {}
+    const box = el.getBoundingClientRect();
+    const cx = box.left + box.width / 2;
+    const cy = box.top + box.height / 2;
+    const opts = {bubbles: true, cancelable: true, view: window,
+                  clientX: cx, clientY: cy, button: 0};
+    try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (e) {}
+    try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
+    try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (e) {}
+    try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
+    try { el.click(); } catch (e) {}
+    try { el.dispatchEvent(new MouseEvent('click', opts)); } catch (e) {}
 };
 
 window.__fb.inputs = function() {
@@ -312,7 +326,6 @@ window.__fb.setValue = function(el, value) {
 window.__fb.findByLabel = function(labelText) {
     const lt = window.__fb.norm(labelText);
     const inputs = window.__fb.inputs();
-
     for (const el of inputs) {
         if (window.__fb.info(el).indexOf(lt) !== -1) {
             return {el: el, how: 'attr'};
@@ -367,11 +380,185 @@ window.__fb.fillByType = function(typeAttr, value) {
     return 'ok_type:' + typeAttr;
 };
 
-window.__fb.fillBirthday = function(m, d, y) {
+// ---- Custom dropdown / combobox engine ----
+
+window.__fb.dropdownTriggers = function() {
+    const all = window.__fb.walk('*');
+    const triggers = [];
+    const seen = new Set();
+    for (const el of all) {
+        if (seen.has(el)) continue;
+        if (!window.__fb.visible(el)) continue;
+        const tag = (el.tagName || '').toLowerCase();
+        if (['script','style','html','body','input','textarea','label'].includes(tag)) continue;
+        const own = window.__fb.norm(el.textContent || '');
+        if (own.length === 0 || own.length > 60) continue;
+        // Check if it's a leaf-ish trigger: children don't repeat same text
+        let childHasText = false;
+        for (const c of el.children) {
+            if (window.__fb.norm(c.textContent || '') === own) {
+                childHasText = true;
+                break;
+            }
+        }
+        if (childHasText) continue;
+
+        const role = (el.getAttribute('role') || '').toLowerCase();
+        const haspop = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+        const expanded = el.getAttribute('aria-expanded');
+        const aria = window.__fb.norm(el.getAttribute('aria-label') || '');
+        const ph = window.__fb.norm(el.getAttribute('placeholder') || '');
+        const cursor = '';
+        let isPointer = false;
+        try {
+            const cs = getComputedStyle(el);
+            isPointer = cs.cursor === 'pointer';
+        } catch (e) {}
+
+        const looksLikeTrigger = (
+            tag === 'select' ||
+            role === 'combobox' ||
+            haspop === 'listbox' ||
+            haspop === 'true' ||
+            expanded !== null ||
+            el.hasAttribute('tabindex') ||
+            isPointer ||
+            tag === 'button'
+        );
+        if (!looksLikeTrigger) continue;
+
+        seen.add(el);
+        const r = el.getBoundingClientRect();
+        triggers.push({
+            el: el,
+            text: own,
+            aria: aria,
+            ph: ph,
+            role: role,
+            tag: tag,
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+            top: Math.round(r.top)
+        });
+    }
+    return triggers;
+};
+
+window.__fb.openDropdown = function(keywords, excludeTexts) {
+    const kws = keywords.map(k => window.__fb.norm(k));
+    const excl = (excludeTexts || []).map(k => window.__fb.norm(k));
+    const triggers = window.__fb.dropdownTriggers();
+
+    // Prefer exact match on text or aria, then contains
+    let best = null;
+    for (const t of triggers) {
+        const full = (t.text + ' ' + t.aria + ' ' + t.ph).trim();
+        if (excl.some(e => e && full.indexOf(e) !== -1 && !kws.some(k => full === k))) {
+            continue;
+        }
+        for (const kw of kws) {
+            if (t.text === kw || t.aria === kw) {
+                best = t;
+                break;
+            }
+        }
+        if (best) break;
+    }
+    if (!best) {
+        for (const t of triggers) {
+            const full = (t.text + ' ' + t.aria + ' ' + t.ph).trim();
+            if (kws.some(kw => full.indexOf(kw) !== -1)) {
+                best = t;
+                break;
+            }
+        }
+    }
+    if (!best) {
+        return JSON.stringify({
+            ok: false, reason: 'trigger_not_found',
+            triggers: triggers.slice(0, 20).map(t =>
+                `${t.tag}/${t.role} "${t.text}" aria="${t.aria}" ${t.w}x${t.h}`)
+        });
+    }
+    window.__fb.lastTrigger = best.el;
+    window.__fb.clickReal(best.el);
+    return JSON.stringify({ok: true, clicked: best.text, tag: best.tag});
+};
+
+window.__fb.visibleOptions = function() {
+    const out = [];
+    const seen = new Set();
+    const push = (el, source) => {
+        if (!el || seen.has(el)) return;
+        if (!window.__fb.visible(el, true)) return;
+        const t = window.__fb.norm(el.textContent || '');
+        if (!t || t.length > 60) return;
+        // Must have no child with same text
+        for (const c of el.children) {
+            if (window.__fb.norm(c.textContent || '') === t) return;
+        }
+        if (window.__fb.lastTrigger === el) return;
+        seen.add(el);
+        out.push({el: el, text: t, source: source});
+    };
+
+    // 1. role=option
+    for (const el of window.__fb.walk("[role='option']")) push(el, 'role_option');
+    // 2. inside role=listbox / menu
+    for (const el of window.__fb.walk("[role='listbox'] *, [role='menu'] *")) {
+        if (window.__fb.visible(el, true)) {
+            const t = window.__fb.norm(el.textContent || '');
+            if (t && t.length <= 40) push(el, 'listbox');
+        }
+    }
+    // 3. li items
+    for (const el of window.__fb.walk("li")) push(el, 'li');
+    // 4. div/span with pointer cursor and short text in fixed/absolute portal
+    for (const el of window.__fb.walk("div, span")) {
+        if (!window.__fb.visible(el, true)) continue;
+        try {
+            const cs = getComputedStyle(el);
+            if (cs.cursor !== 'pointer') continue;
+        } catch (e) { continue; }
+        const t = window.__fb.norm(el.textContent || '');
+        if (t && t.length <= 40) push(el, 'pointer');
+    }
+    return out;
+};
+
+window.__fb.pickOpenOption = function(values, texts, containsMode) {
+    const vals = (values || []).map(v => window.__fb.norm(String(v)));
+    const txts = (texts || []).map(v => window.__fb.norm(String(v)));
+    const opts = window.__fb.visibleOptions();
+
+    // Exact match first
+    for (const o of opts) {
+        if (vals.includes(o.text) || txts.includes(o.text)) {
+            window.__fb.clickReal(o.el);
+            return JSON.stringify({ok: true, matched: o.text, via: o.source});
+        }
+    }
+    // StartsWith / includes
+    for (const o of opts) {
+        for (const v of vals.concat(txts)) {
+            if (v && (o.text.startsWith(v) || o.text.indexOf(v) !== -1)) {
+                window.__fb.clickReal(o.el);
+                return JSON.stringify({ok: true, matched: o.text, via: o.source, partial: true});
+            }
+        }
+    }
+    if (containsMode) {
+        return JSON.stringify({ok: false, reason: 'no_match',
+            sample: opts.slice(0, 15).map(o => o.text)});
+    }
+    return JSON.stringify({ok: false, reason: 'no_match',
+        sample: opts.slice(0, 15).map(o => o.text)});
+};
+
+window.__fb.nativeSelectBirthday = function(m, d, y) {
     const selects = window.__fb.walk('select')
         .filter(s => window.__fb.visible(s));
     if (selects.length < 3) return 'too_few_selects:' + selects.length;
-
     const pick = (s, values, texts) => {
         const norm = x => (x || '').trim().toLowerCase();
         for (const v of values) {
@@ -399,84 +586,15 @@ window.__fb.fillBirthday = function(m, d, y) {
         }
         return null;
     };
-
     const months = ['January','February','March','April','May','June',
                     'July','August','September','October','November','December'];
     const mName = months[m - 1];
     const mAbbr = mName.slice(0, 3);
-
-    let monthSel = null, daySel = null, yearSel = null;
-    for (const s of selects) {
-        const info = (window.__fb.info(s) + ' ' +
-            ((s.options && s.options[0]) ? s.options[0].text : '')).toLowerCase();
-        if (info.indexOf('month') !== -1 && !monthSel) monthSel = s;
-        else if (info.indexOf('day') !== -1 && !daySel) daySel = s;
-        else if (info.indexOf('year') !== -1 && !yearSel) yearSel = s;
-    }
-    if (!monthSel) monthSel = selects[0];
-    if (!daySel) daySel = selects[1];
-    if (!yearSel) yearSel = selects[2];
-
-    const mr = pick(monthSel,
-        [String(m), String(m).padStart(2, '0'), mName, mName.toLowerCase(),
-         mAbbr, mAbbr.toLowerCase()],
-        [mName, mAbbr, String(m)]);
-    const dr = pick(daySel, [String(d), String(d).padStart(2, '0')], [String(d)]);
+    const monthSel = selects[0], daySel = selects[1], yearSel = selects[2];
+    const mr = pick(monthSel, [String(m), String(m).padStart(2,'0'), mName, mName.toLowerCase(), mAbbr, mAbbr.toLowerCase()], [mName, mAbbr, String(m)]);
+    const dr = pick(daySel, [String(d), String(d).padStart(2,'0')], [String(d)]);
     const yr = pick(yearSel, [String(y)], [String(y)]);
-
-    return 'm=' + (mr || 'x') + ' d=' + (dr || 'x') + ' y=' + (yr || 'x');
-};
-
-window.__fb.fillGender = function(wantMale) {
-    const want = wantMale ? ['male','man','m','1'] : ['female','woman','f','2'];
-    const rv = wantMale ? '1' : '2';
-    for (const r of window.__fb.walk("input[name='sex'][value='" + rv + "']")) {
-        if (window.__fb.visible(r)) { r.click(); return 'ok_radio'; }
-    }
-    for (const s of window.__fb.walk('select').filter(s => window.__fb.visible(s))) {
-        const info = (window.__fb.info(s) + ' ' +
-            ((s.options && s.options[0]) ? s.options[0].text : '')).toLowerCase();
-        if (info.indexOf('gender') !== -1
-            || info.indexOf('select your gender') !== -1) {
-            const norm = x => (x || '').trim().toLowerCase();
-            for (const opt of s.options) {
-                const v = norm(opt.value);
-                const t = norm(opt.text);
-                if (want.indexOf(v) !== -1 || want.indexOf(t) !== -1) {
-                    s.value = opt.value;
-                    s.dispatchEvent(new Event('input', {bubbles: true}));
-                    s.dispatchEvent(new Event('change', {bubbles: true}));
-                    return 'ok_select:' + opt.text;
-                }
-            }
-            return 'select_no_option';
-        }
-    }
-    for (const c of window.__fb.walk(
-            "[role='combobox'], [aria-haspopup='listbox'], [role='button']")) {
-        if (!window.__fb.visible(c)) continue;
-        const info = ((c.getAttribute('aria-label') || '') + ' '
-            + (c.textContent || '')).toLowerCase();
-        if (info.indexOf('gender') !== -1
-            || info.indexOf('select your gender') !== -1) {
-            c.click();
-            return 'opened_combobox';
-        }
-    }
-    return 'not_found';
-};
-
-window.__fb.pickComboboxOption = function(wantMale) {
-    const want = wantMale ? ['male','man'] : ['female','woman'];
-    for (const o of window.__fb.walk("[role='option']")) {
-        if (!window.__fb.visible(o)) continue;
-        const t = (o.textContent || '').trim().toLowerCase();
-        if (want.indexOf(t) !== -1) {
-            o.click();
-            return 'ok';
-        }
-    }
-    return 'not_found';
+    return 'native m=' + (mr||'x') + ' d=' + (dr||'x') + ' y=' + (yr||'x');
 };
 
 window.__fb.submitForm = function() {
@@ -493,7 +611,7 @@ window.__fb.submitForm = function() {
             + (el.value || '')).toLowerCase();
         if (prefer.some(w => text.indexOf(w) !== -1)) {
             el.scrollIntoView({block: 'center'});
-            el.click();
+            window.__fb.clickReal(el);
             return 'ok:' + text.trim().slice(0, 40);
         }
     }
@@ -518,7 +636,7 @@ window.__fb.dismissPopups = function() {
         if (!window.__fb.visible(b)) continue;
         const t = (b.textContent || '').trim().toLowerCase();
         if (labels.some(l => t.indexOf(l) !== -1)) {
-            b.click();
+            window.__fb.clickReal(b);
             return 'clicked:' + t;
         }
     }
@@ -533,6 +651,16 @@ window.__fb.dumpInputs = function() {
             + `aria="${(e.getAttribute('aria-label')||'').slice(0,30)}" `
             + `name="${e.name}" id="${e.id}" parent="${pt}"`;
     });
+};
+
+window.__fb.checkGenderError = function() {
+    const t = window.__fb.visibleText().toLowerCase();
+    return t.indexOf('please choose a gender') !== -1;
+};
+
+window.__fb.readDropdowns = function() {
+    const triggers = window.__fb.dropdownTriggers();
+    return triggers.slice(0, 10).map(t => `"${t.text}" aria="${t.aria}"`);
 };
 """
 
@@ -632,6 +760,147 @@ def _wait_form_ready(driver, timeout: float = 25.0) -> tuple[bool, str]:
     return (False, "timeout")
 
 
+def _open_and_pick(driver, trigger_keywords: list[str],
+                   option_values: list[str], option_texts: list[str],
+                   exclude_texts: list[str] | None = None) -> tuple[bool, str]:
+    """Click a custom dropdown trigger, wait for options, pick one."""
+    res_raw = _js(driver, "return window.__fb.openDropdown(arguments[0], arguments[1])",
+                  trigger_keywords, exclude_texts or [])
+    try:
+        res = json.loads(res_raw) if res_raw else {}
+    except Exception:
+        res = {"ok": False, "reason": "bad_json", "raw": str(res_raw)[:100]}
+
+    if not res.get("ok"):
+        return (False, f"open_fail:{res.get('reason')} {res.get('triggers','')[:150]}")
+
+    clicked = res.get("clicked", "?")
+    time.sleep(0.35)
+
+    deadline = time.monotonic() + 4.0
+    last_sample = ""
+    while time.monotonic() < deadline:
+        pick_raw = _js(driver,
+                       "return window.__fb.pickOpenOption(arguments[0], arguments[1], false)",
+                       option_values, option_texts)
+        try:
+            pick = json.loads(pick_raw) if pick_raw else {}
+        except Exception:
+            pick = {}
+        if pick.get("ok"):
+            return (True, f"picked:{pick.get('matched')} ({pick.get('via')})")
+        last_sample = str(pick.get("sample", ""))[:200]
+        time.sleep(0.25)
+
+    return (False, f"no_option (trigger='{clicked}', sample={last_sample})")
+
+
+def _fill_birthday(driver, identity: dict) -> tuple[bool, str]:
+    _inject_js(driver)
+    # 1. Native <select> if present
+    nat_raw = _js(driver,
+                  "return window.__fb.nativeSelectBirthday(arguments[0], arguments[1], arguments[2])",
+                  identity["birth_month"], identity["birth_day"], identity["birth_year"])
+    if nat_raw and str(nat_raw).startswith("native m="):
+        # Check if it actually selected all three
+        if "m=x" not in str(nat_raw) and "d=x" not in str(nat_raw) and "y=x" not in str(nat_raw):
+            log.info(f"birthday (native): {nat_raw}")
+            return (True, str(nat_raw))
+
+    # 2. Custom comboboxes: Month → Day → Year
+    months = ["January","February","March","April","May","June",
+              "July","August","September","October","November","December"]
+    m = identity["birth_month"]
+    d = identity["birth_day"]
+    y = identity["birth_year"]
+    m_name = months[m - 1]
+    m_abbr = m_name[:3]
+
+    ok_m, why_m = _open_and_pick(
+        driver,
+        ["month", "birthday month", "mm"],
+        [str(m), f"{m:02d}", m_name.lower(), m_abbr.lower()],
+        [m_name, m_abbr, str(m)],
+        exclude_texts=["birthday"],
+    )
+    log.info(f"birthday month: {ok_m} ({why_m})")
+    if not ok_m:
+        return (False, f"month:{why_m}")
+    time.sleep(random.uniform(0.3, 0.5))
+
+    ok_d, why_d = _open_and_pick(
+        driver,
+        ["day", "birthday day", "dd"],
+        [str(d), f"{d:02d}"],
+        [str(d)],
+        exclude_texts=["birthday"],
+    )
+    log.info(f"birthday day: {ok_d} ({why_d})")
+    if not ok_d:
+        return (False, f"day:{why_d}")
+    time.sleep(random.uniform(0.3, 0.5))
+
+    ok_y, why_y = _open_and_pick(
+        driver,
+        ["year", "birthday year", "yyyy"],
+        [str(y)],
+        [str(y)],
+        exclude_texts=["birthday"],
+    )
+    log.info(f"birthday year: {ok_y} ({why_y})")
+    if not ok_y:
+        return (False, f"year:{why_y}")
+    time.sleep(random.uniform(0.3, 0.5))
+    return (True, f"m={m_name} d={d} y={y}")
+
+
+def _fill_gender(driver, identity: dict) -> tuple[bool, str]:
+    _inject_js(driver)
+    male = identity["gender"] == "male"
+
+    # Old radio first
+    rv = "1" if male else "2"
+    res = _js(driver,
+              "for (const r of window.__fb.walk(\"input[name='sex'][value='\" + arguments[0] + \"']\")) {"
+              "  if (window.__fb.visible(r)) { window.__fb.clickReal(r); return 'ok_radio'; }"
+              "} return 'not_found';", rv)
+    if str(res) == "ok_radio":
+        log.info("gender: ok_radio")
+        return (True, "radio")
+
+    values = ["male", "man", "m", "1"] if male else ["female", "woman", "f", "2"]
+    texts = ["Male", "Man"] if male else ["Female", "Woman"]
+
+    ok_g, why_g = _open_and_pick(
+        driver,
+        ["select your gender", "gender"],
+        values,
+        texts,
+        exclude_texts=[],
+    )
+    log.info(f"gender pick: {ok_g} ({why_g})")
+    if not ok_g:
+        return (False, why_g)
+
+    time.sleep(random.uniform(0.4, 0.7))
+    # Verify error message is gone
+    if _js(driver, "return window.__fb.checkGenderError()"):
+        # Retry once if error still shown
+        time.sleep(0.5)
+        ok2, why2 = _open_and_pick(
+            driver,
+            ["select your gender", "gender"],
+            values, texts,
+        )
+        log.info(f"gender retry: {ok2} ({why2})")
+        if not ok2:
+            return (False, f"error_persists:{why2}")
+        time.sleep(0.4)
+        if _js(driver, "return window.__fb.checkGenderError()"):
+            return (False, "error_persists")
+    return (True, why_g)
+
+
 def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
     _inject_js(driver)
 
@@ -639,7 +908,10 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
     log.info("visible inputs:")
     for line in dump:
         log.info(f"  {line}")
+    dd = _js(driver, "return window.__fb.readDropdowns()") or []
+    log.info(f"visible dropdown triggers: {dd}")
 
+    # First name
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
             ["first name", "firstname", "given name", "الاسم الأول", "الاسم"],
@@ -649,6 +921,7 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
         return (False, f"first_name:{r}")
     time.sleep(random.uniform(0.3, 0.6))
 
+    # Last name
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
             ["last name", "lastname", "surname", "family name",
@@ -659,24 +932,19 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
         return (False, f"last_name:{r}")
     time.sleep(random.uniform(0.3, 0.6))
 
-    r = _js(driver,
-            "return window.__fb.fillBirthday(arguments[0], arguments[1], arguments[2])",
-            identity["birth_month"], identity["birth_day"], identity["birth_year"])
-    log.info(f"fill birthday: {r}")
+    # Birthday — native selects OR custom comboboxes
+    ok, why = _fill_birthday(driver, identity)
+    if not ok:
+        return (False, f"birthday:{why}")
     time.sleep(random.uniform(0.3, 0.6))
 
-    r = _js(driver,
-            "return window.__fb.fillGender(arguments[0])",
-            identity["gender"] == "male")
-    log.info(f"fill gender: {r}")
-    if str(r) == "opened_combobox":
-        time.sleep(0.8)
-        r2 = _js(driver,
-                 "return window.__fb.pickComboboxOption(arguments[0])",
-                 identity["gender"] == "male")
-        log.info(f"pick gender option: {r2}")
-        time.sleep(random.uniform(0.3, 0.6))
+    # Gender — radio OR custom combobox
+    ok, why = _fill_gender(driver, identity)
+    if not ok:
+        return (False, f"gender:{why}")
+    time.sleep(random.uniform(0.3, 0.6))
 
+    # Email
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
             ["mobile number", "email", "reg_email", "phone", "contact",
@@ -692,6 +960,7 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
             return (False, f"email:{r}")
     time.sleep(random.uniform(0.3, 0.6))
 
+    # Confirm email (optional)
     r = _js(driver,
             "return window.__fb.fillField(arguments[0], arguments[1], null)",
             ["re-enter email", "confirm email", "re-enter",
@@ -700,6 +969,7 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
     log.info(f"fill confirm (optional): {r}")
     time.sleep(random.uniform(0.2, 0.4))
 
+    # Password
     r = _js(driver,
             "return window.__fb.fillByType(arguments[0], arguments[1])",
             "password", identity["password"])
@@ -953,7 +1223,7 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
 
 
 # ==========================================================================
-# Tor helpers
+# Tor
 # ==========================================================================
 
 def _tor_port_check(port: int) -> None:
