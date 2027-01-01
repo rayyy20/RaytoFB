@@ -2,15 +2,9 @@
 """
 fb_creator_bot.py — Telegram bot that creates Facebook accounts.
 
-Prerequisites:
-    * Python 3.10+
-    * Tor running on SOCKS5 127.0.0.1:9050 (system tor) OR
-      127.0.0.1:9150 (Tor Browser's embedded tor)
-    * Firefox installed (Selenium Manager auto-fetches geckodriver)
-    * curl available for /testtor
-
-Install:
-    pip install -r requirements.txt
+Supports both the classic FB signup form and the new Meta Account form.
+Email providers tried in order:
+    mail.tm → mail.gw → neverla → guerrilla
 
 Run (PowerShell):
     $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
@@ -19,13 +13,6 @@ Run (PowerShell):
     $env:TOR_PORT="9150"
     python fb_creator_bot.py
 
-Run (bash/zsh):
-    export TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
-    export OPERATOR_CHAT_ID="123456789"
-    export HEADLESS="no"
-    export TOR_PORT="9150"
-    python3 fb_creator_bot.py
-
 Commands:
     /start           — help
     /create N        — create N accounts (1..10) in parallel
@@ -33,15 +20,13 @@ Commands:
     /stop            — cancel current job
     /config          — show current config
     /settor N        — change tor SOCKS5 port (default 9050)
-    /setfirefox PATH — set Firefox binary (default: system firefox)
+    /setfirefox PATH — set Firefox binary
     /setheadless on|off|auto
     /testtor         — verify tor connection + exit IP
-    /help            — full help
-
-Email providers tried in order:
-    mail.tm → mail.gw → neverla → guerrilla
+    /help            — help
 """
 import asyncio
+import calendar
 import html
 import json
 import logging
@@ -84,7 +69,7 @@ log = logging.getLogger("fb_creator_bot")
 
 DEFAULT_TOR_PORT = 9050
 MAX_ACCOUNTS_PER_COMMAND = 10
-DEFAULT_PARALLEL = 3
+DEFAULT_PARALLEL = 2
 MAILTM_TIMEOUT = 15
 
 
@@ -114,7 +99,6 @@ _config.detect_headless()
 
 
 def esc(value: Any) -> str:
-    """HTML-escape any dynamic value before embedding in a message."""
     return html.escape(str(value))
 
 
@@ -154,15 +138,11 @@ def _gen_password() -> str:
 
 def gen_identity() -> dict[str, Any]:
     gender = random.choice(["male", "female"])
-    if gender == "male":
-        first = random.choice(ALGERIAN_MALE_NAMES)
-    else:
-        first = random.choice(ALGERIAN_FEMALE_NAMES)
+    first = random.choice(
+        ALGERIAN_MALE_NAMES if gender == "male" else ALGERIAN_FEMALE_NAMES)
     last = random.choice(ALGERIAN_LAST_NAMES)
-
     prefix = random.choice(["5", "6", "7"])
     phone = "+213" + prefix + "".join(random.choices(string.digits, k=8))
-
     return {
         "first_name": first,
         "last_name": last,
@@ -205,7 +185,6 @@ def _http_json(url: str, *, method: str = "GET",
 
 
 def _pick_mail_domain(domains: Any) -> str | None:
-    """Extract one domain from hydra:member / public / domains / plain list."""
     if isinstance(domains, dict):
         items = (domains.get("hydra:member")
                  or domains.get("public")
@@ -234,12 +213,10 @@ def _mailtm_create_on(base: str) -> dict[str, str] | None:
         if not domain:
             log.warning(f"{base}: no active domains")
             return None
-
         username = "".join(random.choices(
             string.ascii_lowercase + string.digits, k=10))
         address = f"{username}@{domain}"
         password = _gen_password()
-
         _http_json(
             f"{base}/accounts",
             method="POST",
@@ -273,7 +250,6 @@ def _mailtm_create_on(base: str) -> dict[str, str] | None:
 
 
 def _neverla_create() -> dict[str, str] | None:
-    """Neverla Mail — keyless REST API, several active domains."""
     try:
         data = _http_json("https://mail.neverla.web.id/v1/domains")
         domain = _pick_mail_domain(data)
@@ -295,7 +271,6 @@ def _neverla_create() -> dict[str, str] | None:
 
 
 def _guerrilla_create() -> dict[str, str] | None:
-    """Guerrilla Mail — classic public JSON API."""
     try:
         url = ("https://api.guerrillamail.com/ajax.php"
                "?f=get_email_address&lang=en&ip=127.0.0.1"
@@ -316,7 +291,6 @@ def _guerrilla_create() -> dict[str, str] | None:
 
 
 def mailtm_create_account() -> dict[str, str] | None:
-    """Try mail.tm → mail.gw → neverla → guerrilla."""
     for base in MAILTM_BASES:
         info = _mailtm_create_on(base)
         if info:
@@ -328,7 +302,7 @@ def mailtm_create_account() -> dict[str, str] | None:
 
 
 # ==========================================================================
-# Selenium registration
+# Selenium helpers
 # ==========================================================================
 
 def build_firefox(config: Config) -> webdriver.Firefox:
@@ -338,79 +312,456 @@ def build_firefox(config: Config) -> webdriver.Firefox:
     if config.headless:
         opts.add_argument("-headless")
 
-    # Tor SOCKS5 — set via prefs
+    # Tor SOCKS5
     opts.set_preference("network.proxy.type", 1)
     opts.set_preference("network.proxy.socks", "127.0.0.1")
     opts.set_preference("network.proxy.socks_port", config.tor_port)
     opts.set_preference("network.proxy.socks_version", 5)
     opts.set_preference("network.proxy.socks_remote_dns", True)
 
-    # Anti-detection
+    # Anti-detection + quiet first-run popups
     opts.set_preference("dom.webdriver.enabled", False)
     opts.set_preference("useAutomationExtension", False)
     opts.set_preference("intl.accept_languages", "en-US,en")
     opts.set_preference("privacy.trackingprotection.enabled", False)
+    opts.set_preference("browser.shell.checkDefaultBrowser", False)
+    opts.set_preference("browser.shell.skipDefaultBrowserCheck", True)
+    opts.set_preference("browser.aboutwelcome.enabled", False)
+    opts.set_preference("browser.startup.homepage_override.mstone", "ignore")
+    opts.set_preference(
+        "datareporting.policy.dataSubmissionPolicyBypassNotification", True)
+    opts.set_preference("toolkit.telemetry.reportingpolicy.firstRun", False)
 
     driver = webdriver.Firefox(options=opts)
-    driver.set_page_load_timeout(45)
+    driver.set_page_load_timeout(50)
     try:
         driver.execute_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            "Object.defineProperty(navigator, 'webdriver', "
+            "{get: () => undefined})"
         )
     except Exception:
         pass
     return driver
 
 
-def _is_captcha(driver) -> bool:
-    url = driver.current_url.lower()
-    if "captcha" in url or "checkpoint" in url:
-        return True
+def _visible_body_text(driver) -> str:
     try:
-        body = driver.page_source[:4000].lower()
-        if "security code" in body or "captcha" in body:
+        return driver.find_element(By.TAG_NAME, "body").text.lower()
+    except Exception:
+        try:
+            return driver.page_source.lower()
+        except Exception:
+            return ""
+
+
+def _is_captcha(driver) -> bool:
+    try:
+        url = driver.current_url.lower()
+        if "captcha" in url or "/checkpoint" in url:
+            return True
+        body = _visible_body_text(driver)[:2500]
+        if any(p in body for p in (
+            "security code",
+            "enter the characters you see",
+            "captcha",
+            "confirm your identity",
+            "we need to verify",
+            "please confirm your identity",
+        )):
             return True
     except Exception:
         pass
     return False
 
 
-def _fill_form(driver, identity: dict, email: str) -> None:
-    driver.find_element(By.NAME, "firstname").send_keys(identity["first_name"])
-    time.sleep(random.uniform(0.3, 0.7))
+def _find_displayed(driver,
+                    selectors: list[tuple[str, str]],
+                    timeout: float = 4.0):
+    """Try multiple (By, selector) pairs; return first displayed element."""
+    deadline = time.monotonic() + timeout
+    while True:
+        for by, sel in selectors:
+            try:
+                for el in driver.find_elements(by, sel):
+                    if el.is_displayed():
+                        return el
+            except Exception:
+                pass
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
 
-    driver.find_element(By.NAME, "lastname").send_keys(identity["last_name"])
-    time.sleep(random.uniform(0.3, 0.7))
 
-    driver.find_element(By.NAME, "reg_email__").send_keys(email)
-    time.sleep(random.uniform(0.3, 0.7))
-
+def _type_into(el, text: str) -> None:
     try:
-        driver.find_element(By.NAME, "reg_email_confirmation__").send_keys(email)
-        time.sleep(random.uniform(0.3, 0.7))
+        el.click()
+    except Exception:
+        pass
+    try:
+        el.clear()
+    except Exception:
+        pass
+    time.sleep(random.uniform(0.15, 0.35))
+    el.send_keys(text)
+
+
+def _dismiss_popups(driver) -> None:
+    """Best-effort dismissal of cookie / notification banners."""
+    texts = [
+        "Allow all cookies",
+        "Accept all",
+        "Only allow essential cookies",
+        "Decline optional cookies",
+        "Not now",
+    ]
+    for t in texts:
+        try:
+            btns = driver.find_elements(
+                By.XPATH,
+                f"//*[self::button or @role='button']"
+                f"[contains(normalize-space(.), '{t}')]"
+            )
+            for b in btns:
+                if b.is_displayed():
+                    driver.execute_script("arguments[0].click();", b)
+                    time.sleep(0.4)
+                    return
+        except Exception:
+            continue
+
+
+def _select_native_by_candidates(sel_el, values: list[str],
+                                 texts: list[str]) -> bool:
+    """Select an <option> from a native <select> by value or text."""
+    try:
+        s = Select(sel_el)
+    except Exception:
+        return False
+    opts = sel_el.find_elements(By.TAG_NAME, "option")
+    for v in values:
+        if not v:
+            continue
+        try:
+            s.select_by_value(v)
+            return True
+        except Exception:
+            pass
+        for o in opts:
+            if (o.get_attribute("value") or "") == v:
+                try:
+                    s.select_by_visible_text(o.text)
+                    return True
+                except Exception:
+                    pass
+    for t in texts:
+        if not t:
+            continue
+        tl = t.strip().lower()
+        for o in opts:
+            ot = (o.text or "").strip().lower()
+            if ot == tl:
+                try:
+                    s.select_by_visible_text(o.text)
+                    return True
+                except Exception:
+                    pass
+        for o in opts:
+            ot = (o.text or "").strip().lower()
+            if tl in ot:
+                try:
+                    s.select_by_visible_text(o.text)
+                    return True
+                except Exception:
+                    pass
+    return False
+
+
+def _select_fallback_index(sel_el, target: int, expect_word: str) -> None:
+    """Fallback: select by index when neither value nor text matched.
+    If first option is a placeholder like 'Month' / 'Day', jump to target."""
+    try:
+        s = Select(sel_el)
+        opts = sel_el.find_elements(By.TAG_NAME, "option")
+        if not opts:
+            return
+        first_text = (opts[0].text or "").strip().lower()
+        first_val = (opts[0].get_attribute("value") or "").strip()
+        # Placeholder present → option at index=target (1-based meaning)
+        if expect_word in first_text or first_val == "":
+            idx = target if 0 <= target < len(opts) else len(opts) - 1
+            s.select_by_index(idx)
+        else:
+            idx = target - 1
+            if 0 <= idx < len(opts):
+                s.select_by_index(idx)
     except Exception:
         pass
 
-    driver.find_element(By.NAME, "reg_passwd__").send_keys(identity["password"])
+
+def _fill_birthday(driver, identity: dict) -> None:
+    selects = [s for s in driver.find_elements(By.TAG_NAME, "select")
+               if s.is_displayed()]
+    month_sel = day_sel = year_sel = None
+
+    for s in selects:
+        try:
+            opts = s.find_elements(By.TAG_NAME, "option")
+            first_text = (opts[0].text if opts else "").lower()
+        except Exception:
+            first_text = ""
+        aria = (s.get_attribute("aria-label") or "").lower()
+        name = (s.get_attribute("name") or "").lower()
+        sig = f"{first_text} {aria} {name}"
+        if "month" in sig and month_sel is None:
+            month_sel = s
+        elif "day" in sig and day_sel is None:
+            day_sel = s
+        elif "year" in sig and year_sel is None:
+            year_sel = s
+
+    if not month_sel:
+        month_sel = _find_displayed(driver, [
+            (By.NAME, "birthday_month"),
+            (By.CSS_SELECTOR, 'select[aria-label*="Month" i]'),
+        ], timeout=1)
+    if not day_sel:
+        day_sel = _find_displayed(driver, [
+            (By.NAME, "birthday_day"),
+            (By.CSS_SELECTOR, 'select[aria-label*="Day" i]'),
+        ], timeout=1)
+    if not year_sel:
+        year_sel = _find_displayed(driver, [
+            (By.NAME, "birthday_year"),
+            (By.CSS_SELECTOR, 'select[aria-label*="Year" i]'),
+        ], timeout=1)
+
+    # Positional fallback for missing fields (Meta form order: M, D, Y)
+    if len(selects) >= 3:
+        if month_sel is None:
+            month_sel = selects[0]
+        if day_sel is None:
+            day_sel = selects[1]
+        if year_sel is None:
+            year_sel = selects[2]
+
+    m = identity["birth_month"]
+    d = identity["birth_day"]
+    y = identity["birth_year"]
+
+    if month_sel:
+        ok = _select_native_by_candidates(
+            month_sel,
+            values=[str(m), f"{m:02d}", calendar.month_abbr[m],
+                    calendar.month_abbr[m].lower(),
+                    calendar.month_name[m], calendar.month_name[m].lower()],
+            texts=[calendar.month_name[m], calendar.month_abbr[m], str(m)],
+        )
+        if not ok:
+            _select_fallback_index(month_sel, m, "month")
+        time.sleep(random.uniform(0.25, 0.55))
+
+    if day_sel:
+        ok = _select_native_by_candidates(
+            day_sel,
+            values=[str(d), f"{d:02d}"],
+            texts=[str(d)],
+        )
+        if not ok:
+            _select_fallback_index(day_sel, d, "day")
+        time.sleep(random.uniform(0.25, 0.55))
+
+    if year_sel:
+        _select_native_by_candidates(
+            year_sel,
+            values=[str(y)],
+            texts=[str(y)],
+        )
+        time.sleep(random.uniform(0.25, 0.55))
+
+
+def _fill_gender(driver, identity: dict) -> None:
+    male = identity["gender"] == "male"
+    gender_val = "1" if male else "2"
+
+    # Old form: radio inputs
+    radios = driver.find_elements(
+        By.CSS_SELECTOR, f"input[name='sex'][value='{gender_val}']")
+    for r in radios:
+        if r.is_displayed():
+            try:
+                r.click()
+                time.sleep(random.uniform(0.25, 0.55))
+                return
+            except Exception:
+                pass
+
+    # New form: native <select> labelled "Select your gender"
+    selects = [s for s in driver.find_elements(By.TAG_NAME, "select")
+               if s.is_displayed()]
+    for s in selects:
+        try:
+            opts = s.find_elements(By.TAG_NAME, "option")
+            first_text = (opts[0].text if opts else "").lower()
+        except Exception:
+            first_text = ""
+        aria = (s.get_attribute("aria-label") or "").lower()
+        name = (s.get_attribute("name") or "").lower()
+        sig = f"{first_text} {aria} {name}"
+        if "gender" in sig or "select your gender" in sig:
+            values = ["1", "male", "m"] if male else ["2", "female", "f"]
+            texts = ["Male", "Man"] if male else ["Female", "Woman"]
+            if _select_native_by_candidates(s, values, texts):
+                time.sleep(random.uniform(0.25, 0.55))
+                return
+
+    # Custom combobox fallback
+    target_texts = ["Male", "Man"] if male else ["Female", "Woman"]
+    combos = driver.find_elements(
+        By.CSS_SELECTOR,
+        '[role="combobox"], [aria-haspopup="listbox"], [role="button"]'
+    )
+    for c in combos:
+        try:
+            if not c.is_displayed():
+                continue
+            label = ((c.get_attribute("aria-label") or "") + " "
+                     + (c.text or "")).lower()
+            if "gender" not in label and "select your gender" not in label:
+                continue
+            driver.execute_script("arguments[0].click();", c)
+            time.sleep(0.6)
+            options = driver.find_elements(
+                By.CSS_SELECTOR, '[role="option"], li[role="option"]')
+            for o in options:
+                if not o.is_displayed():
+                    continue
+                ot = (o.text or "").strip().lower()
+                for t in target_texts:
+                    if ot == t.lower():
+                        driver.execute_script("arguments[0].click();", o)
+                        time.sleep(random.uniform(0.25, 0.55))
+                        return
+        except Exception:
+            continue
+
+
+def _click_submit(driver) -> bool:
+    candidates = [
+        (By.NAME, "websubmit"),
+        (By.CSS_SELECTOR, 'button[type="submit"]'),
+        (By.CSS_SELECTOR, 'input[type="submit"]'),
+        (By.CSS_SELECTOR, '[aria-label="Submit"]'),
+        (By.XPATH, '//button[contains(translate(normalize-space(.), '
+                   '"ABCDEFGHIJKLMNOPQRSTUVWXYZ", '
+                   '"abcdefghijklmnopqrstuvwxyz"), "submit")]'),
+        (By.XPATH, '//div[@role="button" and contains(., "Submit")]'),
+        (By.XPATH, '//*[self::button or @role="button"]'
+                   '[contains(normalize-space(.), "Create account")]'),
+    ]
+    for by, sel in candidates:
+        try:
+            for el in driver.find_elements(by, sel):
+                if not el.is_displayed():
+                    continue
+                driver.execute_script(
+                    "arguments[0].scrollIntoView({block: 'center'});", el)
+                time.sleep(random.uniform(0.3, 0.6))
+                try:
+                    el.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", el)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _wait_for_submit_outcome(driver, original_url: str,
+                             original_body: str, timeout: float = 20.0):
+    """Wait until URL or body text changes significantly, or timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(1.2)
+        try:
+            cur_url = driver.current_url
+        except Exception:
+            cur_url = original_url
+        if cur_url != original_url:
+            return True
+        try:
+            cur_body = _visible_body_text(driver)[:800]
+        except Exception:
+            cur_body = ""
+        if cur_body and cur_body != original_body[:800]:
+            # Body text changed - likely moved to next step
+            return True
+    return False
+
+
+def _fill_form(driver, identity: dict, email: str) -> None:
+    first = _find_displayed(driver, [
+        (By.NAME, "firstname"),
+        (By.CSS_SELECTOR, 'input[placeholder="First name"]'),
+        (By.CSS_SELECTOR, 'input[aria-label="First name"]'),
+        (By.XPATH, '//input[contains(@placeholder, "First name") '
+                   'or contains(@aria-label, "First name")]'),
+    ])
+    if first is None:
+        raise RuntimeError("first-name field not found")
+    _type_into(first, identity["first_name"])
     time.sleep(random.uniform(0.3, 0.7))
 
-    Select(driver.find_element(By.NAME, "birthday_day")).select_by_value(
-        str(identity["birth_day"]))
-    Select(driver.find_element(By.NAME, "birthday_month")).select_by_value(
-        str(identity["birth_month"]))
-    Select(driver.find_element(By.NAME, "birthday_year")).select_by_value(
-        str(identity["birth_year"]))
+    last = _find_displayed(driver, [
+        (By.NAME, "lastname"),
+        (By.CSS_SELECTOR, 'input[placeholder="Last name"]'),
+        (By.CSS_SELECTOR, 'input[aria-label="Last name"]'),
+        (By.XPATH, '//input[contains(@placeholder, "Last name") '
+                   'or contains(@aria-label, "Last name")]'),
+    ])
+    if last is None:
+        raise RuntimeError("last-name field not found")
+    _type_into(last, identity["last_name"])
     time.sleep(random.uniform(0.3, 0.7))
 
-    gender_val = "1" if identity["gender"] == "male" else "2"
-    driver.find_element(
-        By.XPATH, f"//input[@name='sex' and @value='{gender_val}']"
-    ).click()
+    _fill_birthday(driver, identity)
+
+    _fill_gender(driver, identity)
+
+    email_el = _find_displayed(driver, [
+        (By.NAME, "reg_email__"),
+        (By.CSS_SELECTOR, 'input[placeholder="Mobile number or email"]'),
+        (By.CSS_SELECTOR, 'input[aria-label="Mobile number or email"]'),
+        (By.XPATH, '//input[contains(@placeholder, '
+                   '"Mobile number or email") '
+                   'or contains(@aria-label, "Mobile number or email") '
+                   'or contains(@placeholder, "Email address")]'),
+    ])
+    if email_el is None:
+        raise RuntimeError("email field not found")
+    _type_into(email_el, email)
+    time.sleep(random.uniform(0.3, 0.7))
+
+    confirm = _find_displayed(driver, [
+        (By.NAME, "reg_email_confirmation__"),
+        (By.CSS_SELECTOR, 'input[placeholder="Re-enter email"]'),
+    ], timeout=1.0)
+    if confirm is not None:
+        _type_into(confirm, email)
+        time.sleep(random.uniform(0.3, 0.7))
+
+    pw = _find_displayed(driver, [
+        (By.NAME, "reg_passwd__"),
+        (By.CSS_SELECTOR, 'input[placeholder="Password"]'),
+        (By.CSS_SELECTOR, 'input[aria-label="Password"]'),
+        (By.CSS_SELECTOR, 'input[type="password"]'),
+    ])
+    if pw is None:
+        raise RuntimeError("password field not found")
+    _type_into(pw, identity["password"])
     time.sleep(random.uniform(0.3, 0.7))
 
 
 def create_account(config: Config) -> dict[str, Any]:
-    """Blocking. One full account creation. Returns result dict."""
     email_info = mailtm_create_account()
     if not email_info:
         return {"status": "failed", "reason": "no_email"}
@@ -427,32 +778,47 @@ def create_account(config: Config) -> dict[str, Any]:
 
     driver = None
     try:
+        log.info(f"create: start {email_info['address']}")
         driver = build_firefox(config)
         driver.get("https://www.facebook.com/reg/")
         wait = WebDriverWait(driver, 25)
+
+        _dismiss_popups(driver)
 
         if _is_captcha(driver):
             result["status"] = "failed"
             result["reason"] = "captcha_on_load"
             return result
 
+        form_ready_sel = (
+            'input[name="firstname"], '
+            'input[placeholder="First name"], '
+            'input[aria-label="First name"]'
+        )
         try:
-            wait.until(EC.presence_of_element_located((By.NAME, "firstname")))
+            wait.until(EC.presence_of_element_located(
+                (By.CSS_SELECTOR, form_ready_sel)))
         except TimeoutException:
             result["status"] = "failed"
             result["reason"] = "form_not_loaded"
             return result
 
+        log.info(f"create: form loaded {email_info['address']}")
         _fill_form(driver, identity, email_info["address"])
+        log.info(f"create: form filled {email_info['address']}")
 
-        try:
-            driver.find_element(By.NAME, "websubmit").click()
-        except Exception:
+        original_url = driver.current_url
+        original_body = _visible_body_text(driver)
+
+        if not _click_submit(driver):
             result["status"] = "failed"
             result["reason"] = "no_submit_button"
             return result
 
-        time.sleep(8)
+        log.info(f"create: submitted {email_info['address']}")
+        _wait_for_submit_outcome(driver, original_url, original_body,
+                                 timeout=20.0)
+        time.sleep(2.0)
 
         if _is_captcha(driver):
             result["status"] = "failed"
@@ -465,23 +831,37 @@ def create_account(config: Config) -> dict[str, Any]:
             result["reason"] = "checkpoint"
             return result
 
-        body_low = driver.page_source.lower()
-        if any(p in body_low for p in
-               ("welcome to facebook", "you're all set", "confirm your email",
-                "we sent a code", "enter the code", "verify your email")):
+        body_low = _visible_body_text(driver)
+        if any(p in body_low for p in (
+            "welcome to facebook",
+            "you're all set",
+            "confirm your email",
+            "we sent a code",
+            "enter the code",
+            "verify your email",
+            "check your email",
+            "confirm your account",
+            "enter the 6-digit code",
+            "6-digit code",
+            "we sent a code to",
+            "we sent a code",
+        )):
             result["status"] = "pending"
             result["reason"] = "email_verification_required"
             result["url"] = driver.current_url
             return result
 
-        if any(p in body_low for p in
-               ("couldn't create", "couldn’t create", "try again",
-                "something went wrong", "an error occurred")):
+        if any(p in body_low for p in (
+            "couldn't create",
+            "couldn’t create",
+            "try again",
+            "something went wrong",
+            "an error occurred",
+        )):
             result["status"] = "failed"
             result["reason"] = "fb_rejected"
             return result
 
-        # Ambiguous
         result["status"] = "pending"
         result["reason"] = "unknown_state"
         result["url"] = driver.current_url
@@ -606,7 +986,6 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [loop.run_in_executor(pool, create_account, config)
                    for _ in range(n)]
-
         for coro in asyncio.as_completed(futures):
             if job.cancelled:
                 for f in futures:
@@ -620,7 +999,6 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
                 result = {"status": "failed",
                           "reason": f"exception: {type(exc).__name__}: "
                                     f"{str(exc)[:60]}"}
-
             job.completed += 1
             job.results.append(result)
             st = result.get("status")
@@ -631,7 +1009,6 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
             else:
                 job.failed += 1
             await _update_status(job)
-
     await _final_report(job)
 
 
@@ -640,7 +1017,6 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
 # ==========================================================================
 
 def _tor_check_port(port: int) -> None:
-    """Raise OSError if the TCP port isn't listening."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(3)
     try:
@@ -650,13 +1026,11 @@ def _tor_check_port(port: int) -> None:
 
 
 def _tor_test(port: int) -> str:
-    """Verify Tor by curling check.torproject.org through it. Returns HTML."""
     try:
         _tor_check_port(port)
     except OSError as exc:
         return (f"❌ tor port <code>{port}</code> not reachable: "
                 f"{esc(exc)}")
-
     try:
         result = subprocess.run(
             ["curl", "-sS", "--max-time", "15",
