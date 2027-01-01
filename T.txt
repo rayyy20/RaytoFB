@@ -1,5 +1,5 @@
 $env:TELEGRAM_BOT_TOKEN="9141929141:AAEuwTSfQF7jb63o8MoJTeN6LjL7TJtwiJs"
-$env:OPERATOR_CHAT_ID=""
+$env:OPERATOR_CHAT_ID="6439217147"
 $env:HEADLESS="no"
 $env:TOR_PORT="9150"
 python fb_creator_bot.py
