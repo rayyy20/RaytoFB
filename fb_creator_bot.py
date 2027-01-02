@@ -2,22 +2,20 @@
 """
 fb_creator_bot.py — Telegram bot for creating Facebook/Meta accounts.
 
-New in this version:
-    * Automatic Tor circuit rotation (SIGNAL NEWNYM via ControlPort) after
-      N consecutive fb_rejected — defeats IP-burn on the exit node
-    * Manual /rotatetor command to force a fresh exit IP
-    * IP logging at batch start, before/after rotation
-    * /setcontrolport, /testrotatetor commands
+Fixes in this version:
+    * Strict Facebook-only message filter (ignores Neverla welcome/test mail)
+    * Robust code extractor: strips HTML, normalizes spaced digits (1 2 3 4 5),
+      ignores URLs/emails/dates/times, explicitly excludes Facebook's zip 94025
+    * Dismisses "Confirmation Error" modal before retrying; waits for input
+    * No blind retry with footer/wrong numbers; retries only on fresh FB mail
+    * Rotates Tor after ANY consecutive failures (not just fb_rejected)
+    * Default rotate threshold = 2 accounts
 
-SETUP REQUIRED for rotation:
-    Tor Browser must expose its ControlPort. Add to
-    <tor-browser>/Browser/TorBrowser/Data/Tor/torrc-defaults:
-
+Tor rotation setup (needed to escape IP-burn):
+    Add to <tor-browser>/Browser/TorBrowser/Tor/torrc-defaults:
         ControlPort 9151
         CookieAuthentication 0
-
-    Then restart Tor Browser. Without this, rotation silently fails and
-    the bot falls back to pausing 60s between batches.
+    Restart Tor Browser. Or run standalone tor.exe with a torrc.
 
 Run (PowerShell):
     $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
@@ -72,7 +70,7 @@ HTTP_TIMEOUT = 10
 CODE_WAIT_AUTO_SEC = 40
 CODE_WAIT_OPERATOR_SEC = 180
 CODE_FRESH_DELAY_SEC = 6.0
-POST_ROTATION_PAUSE_SEC = 20.0
+POST_ROTATION_PAUSE_SEC = 15.0
 
 
 @dataclass
@@ -81,7 +79,7 @@ class Config:
     tor_control_port: int = DEFAULT_TOR_CONTROL_PORT
     firefox_binary: str | None = None
     headless: bool = True
-    auto_rotate_after: int = 3
+    auto_rotate_after: int = 2
 
     def detect_headless(self) -> None:
         env = os.environ.get("HEADLESS", "auto").lower()
@@ -281,34 +279,118 @@ def create_email() -> dict[str, str] | None:
 
 
 # ==========================================================================
-# Verification code extraction + inbox snapshot
+# Facebook message filtering + robust code extraction
 # ==========================================================================
+
+def _is_facebook_message(msg: dict) -> bool:
+    """Strict: only messages from Facebook/Meta."""
+    sender_parts: list[str] = []
+    for k in ("from", "sender", "from_address", "replyTo", "address",
+              "mail_from", "from_name"):
+        v = msg.get(k)
+        if isinstance(v, str):
+            sender_parts.append(v.lower())
+        elif isinstance(v, dict):
+            sender_parts.extend(str(vv).lower() for vv in v.values()
+                                if isinstance(vv, str))
+    sender = " ".join(sender_parts)
+
+    if sender:
+        if any(p in sender for p in
+               ("facebookmail.com", "facebook.com", "meta.com",
+                "facebook", "meta")):
+            return True
+        # If sender exists and is not facebook/meta -> reject (e.g. neverla)
+        return False
+
+    # Fallback when sender field is missing
+    subj = str(msg.get("subject", "") or "").lower()
+    if any(p in subj for p in ("facebook", "meta", "confirmation code",
+                               "security code", "confirm your account")):
+        return True
+    text = " ".join(str(v) for v in msg.values() if isinstance(v, str)).lower()
+    return ("facebookmail.com" in text
+            or "facebook, inc." in text
+            or "meta platforms" in text)
+
 
 def _extract_code_from_text(text: str) -> str | None:
     if not text:
         return None
+
+    # Unescape and strip HTML/CSS/JS
+    text = html.unescape(text)
+    text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
+    text = re.sub(r"<script[\s\S]*?</script>", " ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+
+    # Strip URLs, emails, dates, times
     text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", " ", text)
     text = re.sub(r"\b\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4}\b", " ", text)
-    text = re.sub(r"\b\d{8,}\b", " ", text)
+    text = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", text)
+
+    # Strip long digit runs (>= 7 digits: IDs, tracking, phone)
+    text = re.sub(r"\b\d{7,}\b", " ", text)
+
+    # Normalize spaced/hyphenated single-digit codes: "1 2 3 4 5" -> "12345"
+    text = re.sub(
+        r"(?<!\d)(?:\d[\s\-]){3,}\d(?!\d)",
+        lambda m: re.sub(r"[\s\-]+", "", m.group(0)),
+        text,
+    )
+
+    # Normalize whitespace
+    text = re.sub(r"[\s\u00A0]+", " ", text)
+
+    # Remove known non-code numbers / footer addresses
+    text = re.sub(r"(?:menlo\s+park|willow\s+road)[^\d]{0,20}\d{5}",
+                  " ", text, flags=re.I)
+    text = re.sub(r"\b94025\b", " ", text)
+
+    EXCLUDE = {
+        "94025", "94301", "94304", "10001", "10002",
+        "2024", "2025", "2026", "2027", "2028", "2029", "2030",
+    }
+
+    def clean(c: str) -> str | None:
+        if not c or c in EXCLUDE:
+            return None
+        if len(c) == 4 and c.startswith(("19", "20")):
+            return None
+        return c
+
+    # Priority 1: "code ... 12345" / "code: 12345" / "code is 12345"
     for m in re.finditer(
-        r"(?:code|رمز|pin|verification)\s*(?:is|:)?\s*([0-9]{4,8})",
+        r"(?:code|رمز|pin|verification|confirmation)\s*(?:is|:|-)?\s*([0-9]{4,6})\b",
         text, re.I
     ):
-        return m.group(1)
-    for line in text.splitlines():
-        line = line.strip().strip(".,;:")
-        if re.fullmatch(r"\d{5,6}", line):
-            return line
-    for m in re.finditer(r"\b(\d{5})\b", text):
-        cand = m.group(1)
-        if cand.startswith(("19", "20")):
-            continue
-        return cand
-    for m in re.finditer(r"\b(\d{6})\b", text):
-        cand = m.group(1)
-        if cand.startswith(("19", "20")):
-            continue
-        return cand
+        c = clean(m.group(1))
+        if c:
+            return c
+
+    # Priority 2: "enter ... 12345" / "5-digit code 12345"
+    for m in re.finditer(
+        r"(?:enter|use|type|digits?)\s*(?:the\s*)?(?:5|6)?\s*(?:-\s*)?"
+        r"(?:digit\s*)?(?:code\s*)?[:#-]?\s*([0-9]{5,6})\b",
+        text, re.I
+    ):
+        c = clean(m.group(1))
+        if c:
+            return c
+
+    # Priority 3: standalone 5/6-digit number
+    candidates: list[tuple[int, str]] = []
+    for m in re.finditer(r"(?<!\d)(\d{5,6})(?!\d)", text):
+        c = clean(m.group(1))
+        if c:
+            candidates.append((m.start(), c))
+    if candidates:
+        # Prefer 5-digit (FB confirmemail uses 5-digit), then earliest in text
+        candidates.sort(key=lambda x: (0 if len(x[1]) == 5 else 1, x[0]))
+        return candidates[0][1]
+
     return None
 
 
@@ -319,7 +401,7 @@ def _message_fingerprint(msg: Any) -> str:
                 return f"id:{msg[key]}"
         parts = []
         for key in ("subject", "body", "text", "date",
-                    "createdAt", "receivedAt", "from"):
+                    "createdAt", "receivedAt", "from", "sender"):
             if msg.get(key):
                 parts.append(str(msg[key])[:200])
         if parts:
@@ -388,8 +470,14 @@ def _extract_code_from_message(msg: dict) -> str | None:
             parts.append(v)
     if not parts:
         return None
-    text = "\n".join(parts)
-    return _extract_code_from_text(text)
+    # Try each field separately first (prefer subject/plain text over HTML)
+    for key in ("subject", "text", "body", "html"):
+        v = msg.get(key)
+        if isinstance(v, str) and v:
+            c = _extract_code_from_text(v)
+            if c:
+                return c
+    return _extract_code_from_text("\n".join(parts))
 
 
 def snapshot_inbox(email_info: dict[str, str]) -> set[str]:
@@ -399,8 +487,10 @@ def snapshot_inbox(email_info: dict[str, str]) -> set[str]:
         if not addr:
             return set()
         msgs = _neverla_fetch_messages(addr, timeout=8.0)
-        snaps = {_message_fingerprint(m) for m in msgs}
-        log.info(f"snapshot: {len(snaps)} existing message(s)")
+        fb_msgs = [m for m in msgs if _is_facebook_message(m)]
+        snaps = {_message_fingerprint(m) for m in fb_msgs}
+        log.info(f"snapshot: {len(snaps)} FB message(s) "
+                 f"(total {len(msgs)})")
         return snaps
     return set()
 
@@ -471,22 +561,22 @@ def _fetch_code_neverla(info: dict[str, str], before: set[str],
     msgs = _neverla_fetch_messages(addr, timeout=timeout)
     if not msgs:
         return None
-    new_msgs = [m for m in msgs if _message_fingerprint(m) not in before]
-    fb_keywords = ("facebook", "meta", "confirm", "verify", "code")
-    def is_fb(m: dict) -> bool:
-        txt = " ".join(str(v) for v in m.values() if isinstance(v, str))
-        return any(k in txt.lower() for k in fb_keywords)
-    ordered = [m for m in new_msgs if is_fb(m)] + \
-              [m for m in new_msgs if not is_fb(m)]
-    if not ordered:
-        ordered = [m for m in msgs if is_fb(m)] + \
-                  [m for m in msgs if not is_fb(m)]
+
+    fb_msgs = [m for m in msgs if _is_facebook_message(m)]
+    if not fb_msgs:
+        log.info("neverla: no facebook messages yet "
+                 f"(total={len(msgs)}, ignored non-FB)")
+        return None
+
+    new_fb = [m for m in fb_msgs if _message_fingerprint(m) not in before]
+    old_fb = [m for m in fb_msgs if _message_fingerprint(m) in before]
+    ordered = new_fb + old_fb
+
     for m in ordered:
         code = _extract_code_from_message(m)
         if code and code not in tried:
-            log.info(f"neverla code: {code} "
-                     f"(new={_message_fingerprint(m) not in before}, "
-                     f"fb_like={is_fb(m)})")
+            log.info(f"neverla FB code: {code} "
+                     f"(new={_message_fingerprint(m) not in before})")
             return code
     return None
 
@@ -558,7 +648,6 @@ def _tor_port_check(port: int) -> None:
 
 
 def _get_tor_ip(port: int) -> str:
-    """Return the current Tor exit IP, or '?' on failure."""
     try:
         r = subprocess.run(
             ["curl", "-sS", "--max-time", "10", "--socks5-hostname",
@@ -587,12 +676,12 @@ def _tor_test(port: int) -> str:
         data = json.loads(r.stdout)
         ip = esc(data.get("IP", "?"))
         ctl_status = _check_control_port(_config.tor_control_port)
-        return (f"✅ tor active. exit IP: <code>{ip}</code>\n"
-                f"control port <code>{_config.tor_control_port}</code>: "
-                f"{ctl_status}"
-                if data.get("IsTor")
-                else f"⚠️ proxy but not Tor. IP: <code>{ip}</code>\n"
-                     f"control port: {ctl_status}")
+        if data.get("IsTor"):
+            return (f"✅ tor active. exit IP: <code>{ip}</code>\n"
+                    f"control port <code>{_config.tor_control_port}</code>: "
+                    f"{ctl_status}")
+        return (f"⚠️ proxy but not Tor. IP: <code>{ip}</code>\n"
+                f"control port: {ctl_status}")
     except Exception as exc:
         return f"❌ {esc(exc)}"
 
@@ -642,7 +731,6 @@ def _read_tor_resp(sock: socket.socket, timeout: float = 3.0) -> str:
 
 
 def tor_new_circuit(control_port: int) -> tuple[bool, str]:
-    """Send SIGNAL NEWNYM. Returns (ok, message)."""
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(5)
@@ -674,23 +762,23 @@ def tor_new_circuit(control_port: int) -> tuple[bool, str]:
             pass
 
 
-def rotate_tor_circuit(control_port: int, socks_port: int) -> tuple[bool, str, str]:
-    """Rotate and return (ok, message, new_ip)."""
+def rotate_tor_circuit(control_port: int,
+                       socks_port: int) -> tuple[bool, str, str]:
     ip_before = _get_tor_ip(socks_port)
     ok, msg = tor_new_circuit(control_port)
     if not ok:
         return (False, msg, ip_before)
-    # Wait for Tor to build a new circuit + verify IP changed
     for _ in range(3):
         time.sleep(4.0)
         ip_after = _get_tor_ip(socks_port)
         if ip_after != ip_before and ip_after != "?":
             return (True, f"{msg}, IP {ip_before} → {ip_after}", ip_after)
-    return (True, f"{msg}, IP unchanged ({ip_before})", _get_tor_ip(socks_port))
+    return (True, f"{msg}, IP unchanged ({ip_before})",
+            _get_tor_ip(socks_port))
 
 
 # ==========================================================================
-# JS helpers (Shadow DOM + React)
+# JS helpers
 # ==========================================================================
 
 JS_HELPERS = r"""
@@ -745,6 +833,34 @@ window.__fb.clickReal = function(el) {
     try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
     try { el.click(); } catch (e) {}
     try { el.dispatchEvent(new MouseEvent('click', opts)); } catch (e) {}
+};
+
+window.__fb.dismissErrorModal = function() {
+    const buttons = window.__fb.walk('button')
+        .concat(window.__fb.walk('[role="button"]'))
+        .concat(window.__fb.walk('[aria-label="OK"]'))
+        .concat(window.__fb.walk('[aria-label="Close"]'));
+    for (const el of buttons) {
+        if (!window.__fb.visible(el)) continue;
+        const t = ((el.textContent || '') + ' '
+            + (el.getAttribute('aria-label') || '')).trim().toLowerCase();
+        if (t === 'ok' || t === 'close' || t === '×' || t === 'x'
+            || t === 'got it' || t === 'dismiss') {
+            window.__fb.clickReal(el);
+            return 'clicked:' + t;
+        }
+    }
+    for (const d of window.__fb.walk('[role="dialog"], [aria-modal="true"]')) {
+        if (!window.__fb.visible(d)) continue;
+        const bs = d.querySelectorAll('button, [role="button"]');
+        for (const b of bs) {
+            if (window.__fb.visible(b)) {
+                window.__fb.clickReal(b);
+                return 'dialog_btn:' + (b.textContent || '').trim().slice(0,20);
+            }
+        }
+    }
+    return 'no_modal';
 };
 
 window.__fb.inputs = function() {
@@ -1439,6 +1555,8 @@ def _classify_confirm_verification(cur_url: str,
                                    cur_body: str) -> tuple[bool, str]:
     url_low = cur_url.lower()
     body_low = cur_body.lower()
+    if "/checkpoint" in url_low or "checkpoint" in url_low:
+        return (False, "checkpoint_after_code")
     if "invalid or has expired" in body_low:
         return (False, "code_invalid_or_expired")
     if "confirmation code you entered is invalid" in body_low:
@@ -1478,6 +1596,35 @@ REJECT_PHRASES = (
 )
 
 
+def _dismiss_modal(driver) -> str:
+    _inject_js(driver)
+    r = _js(driver, "return window.__fb.dismissErrorModal()")
+    return str(r or "none")
+
+
+def _fill_code_robust(driver, code: str) -> str:
+    """Dismiss any modal, wait for input, fill code."""
+    dm = _dismiss_modal(driver)
+    if dm and dm != "no_modal":
+        log.info(f"dismiss modal: {dm}")
+        time.sleep(0.8)
+    deadline = time.monotonic() + 3.0
+    last = "no_input"
+    while time.monotonic() < deadline:
+        _inject_js(driver)
+        r = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
+        last = str(r)
+        if last.startswith("ok"):
+            return last
+        # If modal appeared again, dismiss and retry
+        dm2 = _js(driver, "return window.__fb.dismissErrorModal()")
+        if dm2 and str(dm2) != "no_modal":
+            time.sleep(0.6)
+        else:
+            time.sleep(0.4)
+    return last
+
+
 def _handle_confirm_page(driver, email_info: dict[str, str],
                          chat_id: int | None,
                          before_snapshot: set[str],
@@ -1485,61 +1632,119 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
     log.info(f"confirm-page detected. email={email_info['address']}")
     tried_codes: set[str] = set()
     last_reason = "no_attempt"
-    for attempt in range(2):
-        code = wait_for_code(email_info, chat_id,
-                             before=before_snapshot, tried=tried_codes)
-        if not code:
-            log.warning(f"no code obtained for {email_info['address']} "
-                        f"(attempt {attempt+1})")
-            return False
-        if code in tried_codes:
-            log.warning(f"code {code} already tried, waiting for fresh one")
-            time.sleep(5)
-            code = fetch_new_code(email_info, before_snapshot,
-                                  tried_codes, timeout=10.0)
-            if not code:
-                log.warning("no fresh code after retry")
-                break
-        tried_codes.add(code)
-        log.info(f"trying code {code} (attempt {attempt+1}/2)")
-        _inject_js(driver)
-        r = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
-        log.info(f"fillCode: {r}")
-        if not str(r).startswith("ok"):
-            return False
-        time.sleep(random.uniform(0.6, 1.2))
-        orig_url = driver.current_url
-        orig_body = _visible_text(driver)
-        r2 = _js(driver, "return window.__fb.clickContinue()")
-        log.info(f"clickContinue: {r2}")
-        if not str(r2).startswith("ok"):
-            return False
-        cur_url, cur_body = _wait_confirm_outcome(
-            driver, orig_url, orig_body, timeout=12.0)
-        log.info(f"post-code url={cur_url[:120]}")
-        log.info(f"post-code body[:400]={cur_body[:400]!r}")
-        if _is_captcha(driver):
-            result["status"] = "failed"
-            result["reason"] = "captcha_after_code"
-            result["url"] = cur_url
-            result["email_verified"] = False
-            return True
-        verified, vreason = _classify_confirm_verification(cur_url, cur_body)
-        log.info(f"verify check: {vreason} -> verified={verified}")
-        last_reason = vreason
-        if verified:
-            c_user = _wait_for_c_user(driver, timeout=6.0)
-            if c_user:
-                result["c_user"] = c_user
-            result["status"] = "created"
-            result["url"] = cur_url
-            result["email_verified"] = True
-            return True
-        if attempt == 0 and "enter the confirmation code" in cur_body:
-            log.info(f"code {code} rejected ({vreason}), trying fresh code")
-            time.sleep(3.0)
-            continue
-        break
+
+    code = wait_for_code(email_info, chat_id,
+                         before=before_snapshot, tried=tried_codes)
+    if not code:
+        log.warning(f"no FB code obtained for {email_info['address']}")
+        return False
+
+    tried_codes.add(code)
+    log.info(f"trying code {code} (attempt 1/2)")
+    r = _fill_code_robust(driver, code)
+    log.info(f"fillCode: {r}")
+    if not str(r).startswith("ok"):
+        return False
+    time.sleep(random.uniform(0.7, 1.2))
+
+    orig_url = driver.current_url
+    orig_body = _visible_text(driver)
+    _inject_js(driver)
+    r2 = _js(driver, "return window.__fb.clickContinue()")
+    log.info(f"clickContinue: {r2}")
+    if not str(r2).startswith("ok"):
+        return False
+
+    cur_url, cur_body = _wait_confirm_outcome(
+        driver, orig_url, orig_body, timeout=12.0)
+    log.info(f"post-code url={cur_url[:120]}")
+    log.info(f"post-code body[:400]={cur_body[:400]!r}")
+
+    if "checkpoint" in cur_url.lower():
+        result["status"] = "failed"
+        result["reason"] = "checkpoint_after_code"
+        result["url"] = cur_url
+        result["email_verified"] = False
+        return True
+
+    if _is_captcha(driver):
+        result["status"] = "failed"
+        result["reason"] = "captcha_after_code"
+        result["url"] = cur_url
+        result["email_verified"] = False
+        return True
+
+    verified, vreason = _classify_confirm_verification(cur_url, cur_body)
+    log.info(f"verify check: {vreason} -> verified={verified}")
+    last_reason = vreason
+
+    if verified:
+        c_user = _wait_for_c_user(driver, timeout=6.0)
+        if c_user:
+            result["c_user"] = c_user
+        result["status"] = "created"
+        result["url"] = cur_url
+        result["email_verified"] = True
+        return True
+
+    # Rejected — dismiss modal first
+    dm = _dismiss_modal(driver)
+    log.info(f"post-reject modal: {dm}")
+    time.sleep(1.0)
+
+    # Only retry if a NEW Facebook message/code arrived (not footer numbers)
+    fresh = None
+    for _ in range(2):
+        time.sleep(2.0)
+        fresh = fetch_new_code(email_info, before_snapshot, tried_codes,
+                               timeout=5.0)
+        if fresh:
+            break
+    if fresh and fresh not in tried_codes:
+        tried_codes.add(fresh)
+        log.info(f"trying fresh FB code {fresh} (attempt 2/2)")
+        r = _fill_code_robust(driver, fresh)
+        log.info(f"fillCode(2): {r}")
+        if str(r).startswith("ok"):
+            time.sleep(random.uniform(0.7, 1.2))
+            orig_url = driver.current_url
+            orig_body = _visible_text(driver)
+            _inject_js(driver)
+            r2 = _js(driver, "return window.__fb.clickContinue()")
+            log.info(f"clickContinue(2): {r2}")
+            if str(r2).startswith("ok"):
+                cur_url, cur_body = _wait_confirm_outcome(
+                    driver, orig_url, orig_body, timeout=12.0)
+                log.info(f"post-code(2) url={cur_url[:120]}")
+                log.info(f"post-code(2) body[:400]={cur_body[:400]!r}")
+                if "checkpoint" in cur_url.lower():
+                    result["status"] = "failed"
+                    result["reason"] = "checkpoint_after_code"
+                    result["url"] = cur_url
+                    result["email_verified"] = False
+                    return True
+                if _is_captcha(driver):
+                    result["status"] = "failed"
+                    result["reason"] = "captcha_after_code"
+                    result["url"] = cur_url
+                    result["email_verified"] = False
+                    return True
+                verified2, vreason2 = _classify_confirm_verification(
+                    cur_url, cur_body)
+                log.info(f"verify check(2): {vreason2} -> "
+                         f"verified={verified2}")
+                last_reason = vreason2
+                if verified2:
+                    c_user = _wait_for_c_user(driver, timeout=6.0)
+                    if c_user:
+                        result["c_user"] = c_user
+                    result["status"] = "created"
+                    result["url"] = cur_url
+                    result["email_verified"] = True
+                    return True
+    else:
+        log.info("no fresh FB code for retry; failing fast so Tor rotates")
+
     c_user = _wait_for_c_user(driver, timeout=3.0)
     if c_user:
         result["c_user"] = c_user
@@ -1775,7 +1980,7 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
     ip_start = await asyncio.to_thread(_get_tor_ip, config.tor_port)
     log.info(f"[BATCH] starting {n}, IP={ip_start}")
     await _notify(job.chat_id, f"🌐 batch IP: <code>{esc(ip_start)}</code>")
-    consecutive_rej = 0
+    consecutive_bad = 0
     with ThreadPoolExecutor(max_workers=min(n, DEFAULT_PARALLEL)) as pool:
         futures = [loop.run_in_executor(pool, create_account, config,
                                         job.chat_id)
@@ -1795,21 +2000,19 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
             job.completed += 1
             job.results.append(result)
             st = result.get("status")
-            reason = result.get("reason", "")
             if st == "created":
                 job.succeeded += 1
-                consecutive_rej = 0
-            elif st == "pending":
-                job.pending += 1
-                consecutive_rej = 0
+                consecutive_bad = 0
             else:
-                job.failed += 1
-                if reason == "fb_rejected":
-                    consecutive_rej += 1
+                if st == "pending":
+                    job.pending += 1
+                else:
+                    job.failed += 1
+                consecutive_bad += 1
             await _edit(job)
-            if consecutive_rej >= config.auto_rotate_after:
-                log.info(f"[ROTATE] {consecutive_rej} consecutive "
-                         f"fb_rejected — rotating Tor circuit")
+            if consecutive_bad >= config.auto_rotate_after:
+                log.info(f"[ROTATE] {consecutive_bad} consecutive bad "
+                         f"outcomes — rotating Tor circuit")
                 ok, msg, new_ip = await asyncio.to_thread(
                     rotate_tor_circuit,
                     config.tor_control_port, config.tor_port,
@@ -1822,21 +2025,19 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
                         f"🔄 Tor rotation #{job.rotations}: {esc(msg)}"
                     )
                     log.info(f"[ROTATE] pausing "
-                             f"{POST_ROTATION_PAUSE_SEC}s before next account")
+                             f"{POST_ROTATION_PAUSE_SEC}s")
                     await asyncio.sleep(POST_ROTATION_PAUSE_SEC)
                 else:
                     log.warning(f"[ROTATE] failed: {msg}")
                     await _notify(
                         job.chat_id,
                         f"⚠️ Tor rotation failed: {esc(msg)}\n"
-                        f"Add to torrc-defaults: "
-                        f"<code>ControlPort 9151</code> and "
-                        f"<code>CookieAuthentication 0</code>, "
-                        f"restart Tor Browser.\n"
-                        f"Pausing 60s..."
+                        f"Enable ControlPort 9151 + CookieAuthentication 0 "
+                        f"in torrc-defaults, restart Tor.\n"
+                        f"Pausing 45s..."
                     )
-                    await asyncio.sleep(60.0)
-                consecutive_rej = 0
+                    await asyncio.sleep(45.0)
+                consecutive_bad = 0
                 await _edit(job)
     await _final(job)
 
@@ -1873,27 +2074,17 @@ HELP = (
     "<code>/rotatetor</code> — force new Tor circuit (new IP)\n"
     "<code>/settor N</code> — tor SOCKS port (default 9050)\n"
     "<code>/setcontrolport N</code> — tor ControlPort (default 9151)\n"
-    "<code>/setrotate N</code> — rotate after N fb_rejected (default 3)\n"
+    "<code>/setrotate N</code> — rotate after N consecutive bad (default 2)\n"
     "<code>/setfirefox PATH</code> — firefox binary\n"
     "<code>/setheadless on|off|auto</code>\n"
     "<code>/code EMAIL CODE</code> — set verification code manually\n"
     "<code>/help</code> — this message\n"
     "\n"
-    "<b>Tor rotation setup (needed to escape IP-burn):</b>\n"
-    "Add to "
-    "<code>&lt;tor-browser&gt;/Browser/TorBrowser/Data/Tor/torrc-defaults"
-    "</code>:\n"
-    "<code>ControlPort 9151</code>\n"
-    "<code>CookieAuthentication 0</code>\n"
-    "then restart Tor Browser.\n"
-    "\n"
-    "<b>Outcomes:</b>\n"
-    "✅ created (+ c_user) — ✓ verified / ⚠️ unverified\n"
-    "⏳ pending — no c_user yet\n"
-    "❌ failed — captcha / checkpoint / fb_rejected\n"
-    "\n"
-    "The bot auto-rotates Tor after 3 consecutive "
-    "<code>fb_rejected</code> (Facebook IP-burn)."
+    "<b>Code handling:</b>\n"
+    "• Reads only Facebook/Meta emails (ignores Neverla welcome mail)\n"
+    "• Strips HTML, handles spaced codes, excludes zip 94025\n"
+    "• Dismisses Confirmation Error modal before retry\n"
+    "• Rotates Tor automatically after consecutive failures"
 )
 
 
@@ -1915,8 +2106,7 @@ async def cmd_config(m: Message):
         f"• tor ControlPort: <code>{_config.tor_control_port}</code>\n"
         f"• firefox: <code>{esc(_config.firefox_binary or 'auto')}</code>\n"
         f"• headless: <code>{_config.headless}</code>\n"
-        f"• rotate after N rejections: <code>{_config.auto_rotate_after}"
-        f"</code>",
+        f"• rotate after N bad: <code>{_config.auto_rotate_after}</code>",
         parse_mode=ParseMode.HTML)
 
 
@@ -1970,7 +2160,7 @@ async def cmd_setrotate(m: Message):
         await m.answer("N must be 1..10")
         return
     _config.auto_rotate_after = n
-    await m.answer(f"rotate after <code>{n}</code> rejections",
+    await m.answer(f"rotate after <code>{n}</code> bad outcomes",
                    parse_mode=ParseMode.HTML)
 
 
@@ -2031,10 +2221,9 @@ async def cmd_rotatetor(m: Message):
     else:
         await m.answer(
             f"❌ rotation failed: {esc(msg)}\n\n"
-            f"Add to <code>torrc-defaults</code>:\n"
+            f"Enable ControlPort in torrc-defaults:\n"
             f"<code>ControlPort 9151</code>\n"
-            f"<code>CookieAuthentication 0</code>\n"
-            f"and restart Tor Browser.",
+            f"<code>CookieAuthentication 0</code>",
             parse_mode=ParseMode.HTML)
 
 
