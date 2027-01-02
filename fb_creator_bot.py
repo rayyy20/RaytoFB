@@ -2,23 +2,6 @@
 """
 fb_creator_bot.py — Telegram bot for creating Facebook/Meta accounts.
 
-Features:
-    * Shadow DOM + React form filling (Meta signup form)
-    * Custom comboboxes (Birthday Month/Day/Year + Gender)
-    * Strict Facebook-only email filter + robust code extractor
-      (excludes footer 94025, URLs, dates, times, spaced-digit normalization)
-    * Raw FB message debug log (from/subj/ts/body)
-    * Value verification after fill + ActionChains fallback
-    * "I didn't get the code?" click + fresh code retry on rejection
-    * Tor rotation after any consecutive failure (ControlPort/NEWNYM)
-    * HTML-safe Telegram messages
-
-Tor rotation setup (needed to escape IP-burn):
-    Add to <tor-browser>/Browser/TorBrowser/Tor/torrc-defaults:
-        ControlPort 9151
-        CookieAuthentication 0
-    Restart Tor Browser. Or run standalone tor.exe with a torrc.
-
 Run (PowerShell):
     $env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
     $env:OPERATOR_CHAT_ID="123456789"
@@ -26,6 +9,17 @@ Run (PowerShell):
     $env:TOR_PORT="9150"
     $env:TOR_CONTROL_PORT="9151"
     python fb_creator_bot.py
+
+Proxy usage:
+    Send proxies.txt as Document in Telegram → auto-loaded, mode auto-switched
+    /pool · /testproxy N · /setproxymode socks5|http|tor · /clearproxies
+    /rotate — rotate current exit (Tor circuit or next proxy)
+
+Proxy file format (one per line, # comments):
+    host:port
+    host:port:user:pass
+    socks5://user:pass@host:port
+    http://user:pass@host:port
 """
 import asyncio
 import hashlib
@@ -39,6 +33,7 @@ import socket
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,6 +41,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -83,7 +79,9 @@ class Config:
     tor_control_port: int = DEFAULT_TOR_CONTROL_PORT
     firefox_binary: str | None = None
     headless: bool = True
-    auto_rotate_after: int = 2
+    auto_rotate_after: int = 1
+    proxy_mode: str = "tor"          # tor | socks5 | http
+    proxy_file: str | None = None
 
     def detect_headless(self) -> None:
         env = os.environ.get("HEADLESS", "auto").lower()
@@ -134,6 +132,191 @@ def _send_tg_sync(chat_id: int, text: str) -> None:
         )
     except Exception as exc:
         log.warning(f"send_tg_sync failed: {exc}")
+
+
+# ==========================================================================
+# Proxies
+# ==========================================================================
+
+@dataclass
+class Proxy:
+    host: str
+    port: int
+    username: str = ""
+    password: str = ""
+    scheme: str = "socks5"
+
+    @property
+    def has_auth(self) -> bool:
+        return bool(self.username)
+
+    def short(self) -> str:
+        auth = f"{self.username[:3]}***@" if self.username else ""
+        return f"{self.scheme}://{auth}{self.host}:{self.port}"
+
+    def curl_args(self) -> list[str]:
+        if self.scheme == "socks5":
+            if self.username:
+                spec = (f"{self.username}:{self.password}@"
+                        f"{self.host}:{self.port}")
+            else:
+                spec = f"{self.host}:{self.port}"
+            return ["--socks5-hostname", spec]
+        if self.username:
+            url = (f"http://{self.username}:{self.password}@"
+                   f"{self.host}:{self.port}")
+        else:
+            url = f"http://{self.host}:{self.port}"
+        return ["--proxy", url]
+
+
+def _parse_proxy_line(line: str) -> Proxy | None:
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    if "://" in line:
+        scheme, rest = line.split("://", 1)
+        scheme = scheme.lower().replace("socks5h", "socks5")
+        if scheme not in ("socks5", "http", "https"):
+            return None
+        if scheme == "https":
+            scheme = "http"
+        if "@" in rest:
+            auth, hostport = rest.rsplit("@", 1)
+            if ":" in auth:
+                user, pw = auth.split(":", 1)
+            else:
+                user, pw = auth, ""
+        else:
+            user, pw = "", ""
+            hostport = rest
+        if ":" not in hostport:
+            return None
+        host, port_s = hostport.rsplit(":", 1)
+        try:
+            return Proxy(host, int(port_s), user, pw, scheme)
+        except ValueError:
+            return None
+    parts = line.split(":")
+    if len(parts) == 2:
+        try:
+            return Proxy(parts[0], int(parts[1]), scheme="socks5")
+        except ValueError:
+            return None
+    if len(parts) == 4:
+        try:
+            return Proxy(parts[0], int(parts[1]), parts[2], parts[3],
+                         scheme="socks5")
+        except ValueError:
+            return None
+    return None
+
+
+def load_proxies_from_file(path: Path) -> list[Proxy]:
+    out: list[Proxy] = []
+    for line in path.read_text(encoding="utf-8",
+                               errors="ignore").splitlines():
+        p = _parse_proxy_line(line)
+        if p:
+            out.append(p)
+    return out
+
+
+class ProxyPool:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proxies: list[Proxy] = []
+        self._burned: set[int] = set()
+        self._idx = 0
+        self._current: Proxy | None = None
+
+    def load(self, proxies: list[Proxy]) -> None:
+        with self._lock:
+            self._proxies = list(proxies)
+            self._burned = set()
+            self._idx = 0
+            self._current = None
+
+    def size(self) -> int:
+        return len(self._proxies)
+
+    def usable(self) -> int:
+        return len([p for i, p in enumerate(self._proxies)
+                    if i not in self._burned])
+
+    def next(self) -> Proxy | None:
+        with self._lock:
+            if not self._proxies:
+                return None
+            n = len(self._proxies)
+            for _ in range(n):
+                i = self._idx
+                self._idx = (self._idx + 1) % n
+                if i not in self._burned:
+                    self._current = self._proxies[i]
+                    return self._current
+            log.warning("all proxies burned — resetting burn set")
+            self._burned.clear()
+            self._idx = 0
+            self._current = self._proxies[0]
+            return self._current
+
+    def mark_current_burned(self) -> None:
+        with self._lock:
+            if self._current is None:
+                return
+            try:
+                i = self._proxies.index(self._current)
+                self._burned.add(i)
+            except ValueError:
+                pass
+
+    def current(self) -> Proxy | None:
+        return self._current
+
+    def first_n(self, n: int) -> list[Proxy]:
+        with self._lock:
+            return list(self._proxies[:n])
+
+
+_proxy_pool = ProxyPool()
+
+
+def _get_exit_ip_via_proxy(proxy: Proxy, timeout: float = 10.0) -> str:
+    try:
+        cmd = ["curl", "-sS", "--max-time", str(int(timeout))]
+        cmd += proxy.curl_args()
+        cmd.append("https://ipinfo.io/json")
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout + 5)
+        if r.returncode == 0:
+            data = json.loads(r.stdout)
+            return str(data.get("ip", "?"))
+    except Exception as exc:
+        log.debug(f"ip check failed via {proxy.short()}: {exc}")
+    return "?"
+
+
+def _test_proxy(proxy: Proxy) -> tuple[bool, str]:
+    try:
+        cmd = ["curl", "-sS", "--max-time", "15"]
+        cmd += proxy.curl_args()
+        cmd.append("https://ipinfo.io/json")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return (False, f"curl: {r.stderr.strip()[:120]}")
+        data = json.loads(r.stdout)
+        ip = data.get("ip", "?")
+        country = data.get("country", "?")
+        city = data.get("city", "?")
+        org = data.get("org", "?")[:40]
+        return (True, f"{ip} ({city}, {country}) — {org}")
+    except subprocess.TimeoutExpired:
+        return (False, "timeout")
+    except json.JSONDecodeError:
+        return (False, "non-json response")
+    except Exception as exc:
+        return (False, str(exc)[:100])
 
 
 # ==========================================================================
@@ -228,7 +411,8 @@ def _neverla() -> dict[str, str] | None:
         d = _pick_domain(_http_json("https://mail.neverla.web.id/v1/domains"))
         if not d:
             return None
-        u = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+        u = "".join(random.choices(string.ascii_lowercase + string.digits,
+                                   k=10))
         return {"address": f"{u}@{d}", "password": "", "token": "",
                 "provider": "neverla"}
     except Exception as exc:
@@ -241,7 +425,8 @@ def _mailtm(base: str) -> dict[str, str] | None:
         d = _pick_domain(_http_json(f"{base}/domains"))
         if not d:
             return None
-        u = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+        u = "".join(random.choices(string.ascii_lowercase + string.digits,
+                                   k=10))
         addr = f"{u}@{d}"
         pw = _gen_password()
         _http_json(f"{base}/accounts", method="POST",
@@ -309,7 +494,8 @@ def _is_facebook_message(msg: dict) -> bool:
     if any(p in subj for p in ("facebook", "meta", "confirmation code",
                                "security code", "confirm your account")):
         return True
-    text = " ".join(str(v) for v in msg.values() if isinstance(v, str)).lower()
+    text = " ".join(str(v) for v in msg.values()
+                    if isinstance(v, str)).lower()
     return ("facebookmail.com" in text
             or "facebook, inc." in text
             or "meta platforms" in text)
@@ -318,28 +504,22 @@ def _is_facebook_message(msg: dict) -> bool:
 def _extract_code_from_text(text: str) -> str | None:
     if not text:
         return None
-
     text = html.unescape(text)
     text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
     text = re.sub(r"<script[\s\S]*?</script>", " ", text, flags=re.I)
     text = re.sub(r"<[^>]+>", " ", text)
-
     text = re.sub(r"https?://\S+", " ", text)
     text = re.sub(
         r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", " ", text)
     text = re.sub(r"\b\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4}\b", " ", text)
     text = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", text)
     text = re.sub(r"\b\d{7,}\b", " ", text)
-
-    # Normalize spaced single-digit codes: "1 2 3 4 5" -> "12345"
     text = re.sub(
         r"(?<!\d)(?:\d[\s\-]){3,}\d(?!\d)",
         lambda m: re.sub(r"[\s\-]+", "", m.group(0)),
         text,
     )
     text = re.sub(r"[\s\u00A0]+", " ", text)
-
-    # Drop addresses/footer zip
     text = re.sub(r"(?:menlo\s+park|willow\s+road)[^\d]{0,20}\d{5}",
                   " ", text, flags=re.I)
     text = re.sub(r"\b94025\b", " ", text)
@@ -357,7 +537,8 @@ def _extract_code_from_text(text: str) -> str | None:
         return c
 
     for m in re.finditer(
-        r"(?:code|رمز|pin|verification|confirmation)\s*(?:is|:|-)?\s*([0-9]{4,6})\b",
+        r"(?:code|رمز|pin|verification|confirmation)\s*(?:is|:|-)?\s*"
+        r"([0-9]{4,6})\b",
         text, re.I
     ):
         c = clean(m.group(1))
@@ -612,6 +793,26 @@ def _fetch_code_neverla(info: dict[str, str], before: set[str],
     return None
 
 
+def _has_action_needed_email(email_info: dict[str, str],
+                             before: set[str]) -> bool:
+    if "neverla" not in email_info.get("provider", ""):
+        return False
+    addr = email_info.get("address", "")
+    if not addr:
+        return False
+    msgs = _neverla_fetch_messages(addr, timeout=6.0)
+    for m in msgs:
+        if not _is_facebook_message(m):
+            continue
+        if _message_fingerprint(m) in before:
+            continue
+        subj = str(m.get("subject", "")).lower()
+        frm = (str(m.get("from", "") or m.get("sender", "") or "")).lower()
+        if "action needed" in subj or "security@facebookmail.com" in frm:
+            return True
+    return False
+
+
 def fetch_new_code(email_info: dict[str, str], before: set[str],
                    tried: set[str], timeout: float = 15.0) -> str | None:
     provider = email_info.get("provider", "")
@@ -666,7 +867,7 @@ def wait_for_code(email_info: dict[str, str], chat_id: int | None,
 
 
 # ==========================================================================
-# Tor rotation + IP check
+# Tor helpers
 # ==========================================================================
 
 def _tor_port_check(port: int) -> None:
@@ -682,11 +883,11 @@ def _get_tor_ip(port: int) -> str:
     try:
         r = subprocess.run(
             ["curl", "-sS", "--max-time", "10", "--socks5-hostname",
-             f"127.0.0.1:{port}", "https://check.torproject.org/api/ip"],
+             f"127.0.0.1:{port}", "https://ipinfo.io/json"],
             capture_output=True, text=True, timeout=15)
         if r.returncode == 0:
             data = json.loads(r.stdout)
-            return str(data.get("IP", "?"))
+            return str(data.get("ip", "?"))
     except Exception:
         pass
     return "?"
@@ -700,19 +901,16 @@ def _tor_test(port: int) -> str:
     try:
         r = subprocess.run(
             ["curl", "-sS", "--max-time", "15", "--socks5-hostname",
-             f"127.0.0.1:{port}", "https://check.torproject.org/api/ip"],
+             f"127.0.0.1:{port}", "https://ipinfo.io/json"],
             capture_output=True, text=True, timeout=20)
         if r.returncode != 0:
             return f"❌ curl: {esc(r.stderr.strip()[:200])}"
         data = json.loads(r.stdout)
-        ip = esc(data.get("IP", "?"))
+        ip = esc(data.get("ip", "?"))
         ctl_status = _check_control_port(_config.tor_control_port)
-        if data.get("IsTor"):
-            return (f"✅ tor active. exit IP: <code>{ip}</code>\n"
-                    f"control port <code>{_config.tor_control_port}</code>: "
-                    f"{ctl_status}")
-        return (f"⚠️ proxy but not Tor. IP: <code>{ip}</code>\n"
-                f"control port: {ctl_status}")
+        return (f"✅ tor active. exit IP: <code>{ip}</code>\n"
+                f"control port <code>{_config.tor_control_port}</code>: "
+                f"{ctl_status}")
     except Exception as exc:
         return f"❌ {esc(exc)}"
 
@@ -735,7 +933,7 @@ def _check_control_port(port: int) -> str:
         sock.close()
         if resp.startswith("250"):
             return "✅ auth ok (rotation available)"
-        return f"⚠️ auth failed: {esc(resp[:60])} — enable CookieAuthentication 0"
+        return f"⚠️ auth failed: {esc(resp[:60])}"
     except Exception as exc:
         return f"⚠️ {esc(exc)}"
 
@@ -806,6 +1004,45 @@ def rotate_tor_circuit(control_port: int,
             return (True, f"{msg}, IP {ip_before} → {ip_after}", ip_after)
     return (True, f"{msg}, IP unchanged ({ip_before})",
             _get_tor_ip(socks_port))
+
+
+def _get_current_exit_ip() -> str:
+    if _config.proxy_mode == "tor":
+        return _get_tor_ip(_config.tor_port)
+    proxy = _proxy_pool.current()
+    if proxy is None:
+        return "?"
+    return _get_exit_ip_via_proxy(proxy)
+
+
+def _preflight_check(config: Config) -> str | None:
+    """Return error string if not ready, else None."""
+    if config.proxy_mode == "tor":
+        try:
+            _tor_port_check(config.tor_port)
+        except OSError as exc:
+            return f"❌ tor port <code>{config.tor_port}</code>: {esc(exc)}"
+        return None
+    if _proxy_pool.size() == 0:
+        return ("❌ no proxies loaded — send proxies.txt as Document "
+                "(📎 → File) or use <code>/proxyfile</code>")
+    if _proxy_pool.usable() == 0:
+        return ("⚠️ all proxies burned — <code>/clearproxies</code> "
+                "then re-send file")
+    return None
+
+
+def _rotate_current_exit(config: Config) -> tuple[bool, str, str]:
+    if config.proxy_mode == "tor":
+        return rotate_tor_circuit(config.tor_control_port, config.tor_port)
+    old = _proxy_pool.current()
+    _proxy_pool.mark_current_burned()
+    nxt = _proxy_pool.next()
+    if nxt is None:
+        return (False, "no next proxy in pool", "?")
+    new_ip = _get_exit_ip_via_proxy(nxt)
+    old_str = old.short() if old else "?"
+    return (True, f"proxy {old_str} → {nxt.short()}", new_ip)
 
 
 # ==========================================================================
@@ -1343,10 +1580,30 @@ def _visible_text(driver) -> str:
         return ""
 
 
+def _is_human_checkpoint(driver) -> bool:
+    try:
+        url = driver.current_url.lower()
+        body = _visible_text(driver)[:3000]
+        if "/check" in url and any(p in body for p in (
+                "confirm you're human", "confirm you’re human",
+                "use your profile", "takes about a minute")):
+            return True
+        if any(p in body for p in (
+                "confirm you're human", "confirm you’re human",
+                "confirm you are human", "use your profile")):
+            return True
+        return False
+    except Exception:
+        return False
+
+
 def _is_captcha(driver) -> bool:
     try:
         url = driver.current_url.lower()
-        if "captcha" in url or "/checkpoint" in url:
+        if ("captcha" in url or "/checkpoint" in url
+                or "/check/" in url):
+            return True
+        if _is_human_checkpoint(driver):
             return True
         body = _visible_text(driver)[:2500]
         return any(p in body for p in (
@@ -1384,11 +1641,35 @@ def build_firefox(config: Config) -> webdriver.Firefox:
     if config.headless:
         opts.add_argument("-headless")
 
-    opts.set_preference("network.proxy.type", 1)
-    opts.set_preference("network.proxy.socks", "127.0.0.1")
-    opts.set_preference("network.proxy.socks_port", config.tor_port)
-    opts.set_preference("network.proxy.socks_version", 5)
-    opts.set_preference("network.proxy.socks_remote_dns", True)
+    if config.proxy_mode == "tor":
+        opts.set_preference("network.proxy.type", 1)
+        opts.set_preference("network.proxy.socks", "127.0.0.1")
+        opts.set_preference("network.proxy.socks_port", config.tor_port)
+        opts.set_preference("network.proxy.socks_version", 5)
+        opts.set_preference("network.proxy.socks_remote_dns", True)
+    else:
+        proxy = _proxy_pool.next()
+        if proxy is None:
+            raise RuntimeError(
+                "no proxies in pool — send proxies.txt as Document or "
+                "use /proxyfile")
+        log.info(f"using proxy: {proxy.short()}")
+        opts.set_preference("network.proxy.type", 1)
+        if proxy.scheme == "socks5":
+            opts.set_preference("network.proxy.socks", proxy.host)
+            opts.set_preference("network.proxy.socks_port", proxy.port)
+            opts.set_preference("network.proxy.socks_version", 5)
+            opts.set_preference("network.proxy.socks_remote_dns", True)
+            if proxy.username:
+                opts.set_preference("network.proxy.socks_username",
+                                    proxy.username)
+                opts.set_preference("network.proxy.socks_password",
+                                    proxy.password)
+        else:
+            opts.set_preference("network.proxy.http", proxy.host)
+            opts.set_preference("network.proxy.http_port", proxy.port)
+            opts.set_preference("network.proxy.ssl", proxy.host)
+            opts.set_preference("network.proxy.ssl_port", proxy.port)
 
     opts.set_preference("dom.webdriver.enabled", False)
     opts.set_preference("useAutomationExtension", False)
@@ -1439,21 +1720,25 @@ def _wait_form_ready(driver, timeout: float = 25.0) -> tuple[bool, str]:
 def _open_and_pick(driver, trigger_keywords: list[str],
                    option_values: list[str], option_texts: list[str],
                    exclude_texts: list[str] | None = None) -> tuple[bool, str]:
-    res_raw = _js(driver, "return window.__fb.openDropdown(arguments[0], arguments[1])",
+    res_raw = _js(driver,
+                  "return window.__fb.openDropdown(arguments[0], "
+                  "arguments[1])",
                   trigger_keywords, exclude_texts or [])
     try:
         res = json.loads(res_raw) if res_raw else {}
     except Exception:
         res = {"ok": False, "reason": "bad_json", "raw": str(res_raw)[:100]}
     if not res.get("ok"):
-        return (False, f"open_fail:{res.get('reason')} {str(res.get('triggers',''))[:150]}")
+        return (False, f"open_fail:{res.get('reason')} "
+                       f"{str(res.get('triggers',''))[:150]}")
     clicked = res.get("clicked", "?")
     time.sleep(0.35)
     deadline = time.monotonic() + 4.0
     last_sample = ""
     while time.monotonic() < deadline:
         pick_raw = _js(driver,
-                       "return window.__fb.pickOpenOption(arguments[0], arguments[1], false)",
+                       "return window.__fb.pickOpenOption("
+                       "arguments[0], arguments[1], false)",
                        option_values, option_texts)
         try:
             pick = json.loads(pick_raw) if pick_raw else {}
@@ -1463,20 +1748,25 @@ def _open_and_pick(driver, trigger_keywords: list[str],
             return (True, f"picked:{pick.get('matched')} ({pick.get('via')})")
         last_sample = str(pick.get("sample", ""))[:200]
         time.sleep(0.25)
-    return (False, f"no_option (trigger='{clicked}', sample={last_sample})")
+    return (False,
+            f"no_option (trigger='{clicked}', sample={last_sample})")
 
 
 def _fill_birthday(driver, identity: dict) -> tuple[bool, str]:
     _inject_js(driver)
     nat_raw = _js(driver,
-                  "return window.__fb.nativeSelectBirthday(arguments[0], arguments[1], arguments[2])",
-                  identity["birth_month"], identity["birth_day"], identity["birth_year"])
+                  "return window.__fb.nativeSelectBirthday("
+                  "arguments[0], arguments[1], arguments[2])",
+                  identity["birth_month"], identity["birth_day"],
+                  identity["birth_year"])
     if nat_raw and str(nat_raw).startswith("native m="):
-        if "m=x" not in str(nat_raw) and "d=x" not in str(nat_raw) and "y=x" not in str(nat_raw):
+        if ("m=x" not in str(nat_raw)
+                and "d=x" not in str(nat_raw)
+                and "y=x" not in str(nat_raw)):
             log.info(f"birthday (native): {nat_raw}")
             return (True, str(nat_raw))
-    months = ["January","February","March","April","May","June",
-              "July","August","September","October","November","December"]
+    months = ["January", "February", "March", "April", "May", "June",
+              "July", "August", "September", "October", "November", "December"]
     m = identity["birth_month"]
     d = identity["birth_day"]
     y = identity["birth_year"]
@@ -1512,13 +1802,16 @@ def _fill_gender(driver, identity: dict) -> tuple[bool, str]:
     male = identity["gender"] == "male"
     rv = "1" if male else "2"
     res = _js(driver,
-              "for (const r of window.__fb.walk(\"input[name='sex'][value='\" + arguments[0] + \"']\")) {"
-              "  if (window.__fb.visible(r)) { window.__fb.clickReal(r); return 'ok_radio'; }"
+              "for (const r of window.__fb.walk("
+              "\"input[name='sex'][value='\" + arguments[0] + \"']\")) {"
+              "  if (window.__fb.visible(r)) { window.__fb.clickReal(r); "
+              "return 'ok_radio'; }"
               "} return 'not_found';", rv)
     if str(res) == "ok_radio":
         log.info("gender: ok_radio")
         return (True, "radio")
-    values = ["male", "man", "m", "1"] if male else ["female", "woman", "f", "2"]
+    values = (["male", "man", "m", "1"] if male
+              else ["female", "woman", "f", "2"])
     texts = ["Male", "Man"] if male else ["Female", "Woman"]
     ok_g, why_g = _open_and_pick(
         driver, ["select your gender", "gender"],
@@ -1537,15 +1830,18 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
     for line in dump:
         log.info(f"  {line}")
     r = _js(driver,
-            "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
-            ["first name", "firstname", "given name", "الاسم الأول", "الاسم"],
+            "return window.__fb.fillField("
+            "arguments[0], arguments[1], arguments[2])",
+            ["first name", "firstname", "given name",
+             "الاسم الأول", "الاسم"],
             identity["first_name"], 0)
     log.info(f"fill first: {r}")
     if not str(r).startswith("ok"):
         return (False, f"first_name:{r}")
     time.sleep(random.uniform(0.3, 0.6))
     r = _js(driver,
-            "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
+            "return window.__fb.fillField("
+            "arguments[0], arguments[1], arguments[2])",
             ["last name", "lastname", "surname", "family name",
              "اللقب", "اسم العائلة"],
             identity["last_name"], 1)
@@ -1562,32 +1858,37 @@ def _fill_form(driver, identity: dict, email: str) -> tuple[bool, str]:
         return (False, f"gender:{why}")
     time.sleep(random.uniform(0.3, 0.6))
     r = _js(driver,
-            "return window.__fb.fillField(arguments[0], arguments[1], arguments[2])",
+            "return window.__fb.fillField("
+            "arguments[0], arguments[1], arguments[2])",
             ["mobile number", "email", "reg_email", "phone", "contact",
              "البريد", "الهاتف"],
             email, 2)
     log.info(f"fill email: {r}")
     if not str(r).startswith("ok"):
         r2 = _js(driver,
-                 "return window.__fb.fillByType(arguments[0], arguments[1])",
+                 "return window.__fb.fillByType("
+                 "arguments[0], arguments[1])",
                  "email", email)
         log.info(f"fill email by type: {r2}")
         if not str(r2).startswith("ok"):
             return (False, f"email:{r}")
     time.sleep(random.uniform(0.3, 0.6))
     r = _js(driver,
-            "return window.__fb.fillField(arguments[0], arguments[1], null)",
+            "return window.__fb.fillField("
+            "arguments[0], arguments[1], null)",
             ["re-enter email", "confirm email", "re-enter",
              "reg_email_confirmation"], email)
     log.info(f"fill confirm (optional): {r}")
     time.sleep(random.uniform(0.2, 0.4))
     r = _js(driver,
-            "return window.__fb.fillByType(arguments[0], arguments[1])",
+            "return window.__fb.fillByType("
+            "arguments[0], arguments[1])",
             "password", identity["password"])
     log.info(f"fill password: {r}")
     if not str(r).startswith("ok"):
         r2 = _js(driver,
-                 "return window.__fb.fillField(arguments[0], arguments[1], null)",
+                 "return window.__fb.fillField("
+                 "arguments[0], arguments[1], null)",
                  ["password", "reg_passwd", "كلمة السر", "كلمة المرور"],
                  identity["password"])
         log.info(f"fill password fallback: {r2}")
@@ -1616,7 +1917,8 @@ def _wait_page_loaded(driver, timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            if driver.execute_script("return document.readyState") == "complete":
+            if driver.execute_script(
+                    "return document.readyState") == "complete":
                 return
         except Exception:
             pass
@@ -1644,6 +1946,12 @@ def _classify_confirm_verification(cur_url: str,
                                    cur_body: str) -> tuple[bool, str]:
     url_low = cur_url.lower()
     body_low = cur_body.lower()
+    if ("confirm you're human" in body_low
+            or "confirm you’re human" in body_low
+            or "confirm you are human" in body_low
+            or "use your profile" in body_low
+            or "/check/" in url_low):
+        return (False, "human_checkpoint")
     if "/checkpoint" in url_low or "checkpoint" in url_low:
         return (False, "checkpoint_after_code")
     if "invalid or has expired" in body_low:
@@ -1711,7 +2019,6 @@ def _fill_code_robust(driver, code: str) -> str:
     if dm and dm != "no_modal":
         log.info(f"dismiss modal: {dm}")
         time.sleep(0.8)
-
     _inject_js(driver)
     r1 = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
     log.info(f"fillCode setValue: {r1}")
@@ -1722,7 +2029,6 @@ def _fill_code_robust(driver, code: str) -> str:
         if str(val) == code:
             return r1
         log.info("value mismatch — trying send_keys")
-
     r2 = _fill_code_sendkeys(driver, code)
     log.info(f"fillCode send_keys: {r2}")
     if str(r2).startswith("ok"):
@@ -1730,7 +2036,6 @@ def _fill_code_robust(driver, code: str) -> str:
         log.info(f"field value after send_keys: {val!r}")
         if str(val) == code:
             return r2
-
     return f"both_failed:{r1},{r2}"
 
 
@@ -1769,6 +2074,14 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
     log.info(f"post-code url={cur_url[:120]}")
     log.info(f"post-code body[:400]={cur_body[:400]!r}")
 
+    if _is_human_checkpoint(driver):
+        log.info("human checkpoint page detected after code")
+        result["status"] = "failed"
+        result["reason"] = "human_checkpoint"
+        result["url"] = cur_url
+        result["email_verified"] = False
+        return True
+
     if "checkpoint" in cur_url.lower():
         result["status"] = "failed"
         result["reason"] = "checkpoint_after_code"
@@ -1796,17 +2109,25 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
         result["email_verified"] = True
         return True
 
-    # Rejected — dismiss modal first
     dm = _dismiss_modal(driver)
     log.info(f"post-reject modal: {dm}")
     time.sleep(1.0)
 
-    # Try "I didn't get the code?" — triggers FB to send a fresh code
     _inject_js(driver)
     dg = _js(driver, "return window.__fb.clickDidntGetCode()")
     log.info(f"clickDidntGetCode: {dg}")
     if str(dg).startswith("ok"):
         time.sleep(8.0)
+        if _has_action_needed_email(email_info, before_snapshot):
+            log.info("FB sent 'Action needed' — checkpoint required")
+            c_user = _wait_for_c_user(driver, timeout=3.0)
+            if c_user:
+                result["c_user"] = c_user
+            result["status"] = "failed"
+            result["reason"] = "human_checkpoint"
+            result["url"] = driver.current_url
+            result["email_verified"] = False
+            return True
         fresh = None
         for _ in range(3):
             fresh = fetch_new_code(email_info, before_snapshot,
@@ -1822,6 +2143,17 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
                                    tried_codes, timeout=5.0)
             if fresh:
                 break
+
+    if _is_human_checkpoint(driver):
+        log.info("human checkpoint page after 'didn't get code'")
+        c_user = _wait_for_c_user(driver, timeout=3.0)
+        if c_user:
+            result["c_user"] = c_user
+        result["status"] = "failed"
+        result["reason"] = "human_checkpoint"
+        result["url"] = driver.current_url
+        result["email_verified"] = False
+        return True
 
     if fresh and fresh not in tried_codes:
         tried_codes.add(fresh)
@@ -1840,6 +2172,15 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
                     driver, orig_url, orig_body, timeout=12.0)
                 log.info(f"post-code(2) url={cur_url[:120]}")
                 log.info(f"post-code(2) body[:400]={cur_body[:400]!r}")
+                if _is_human_checkpoint(driver):
+                    c_user = _wait_for_c_user(driver, timeout=3.0)
+                    if c_user:
+                        result["c_user"] = c_user
+                    result["status"] = "failed"
+                    result["reason"] = "human_checkpoint"
+                    result["url"] = cur_url
+                    result["email_verified"] = False
+                    return True
                 if "checkpoint" in cur_url.lower():
                     result["status"] = "failed"
                     result["reason"] = "checkpoint_after_code"
@@ -1866,7 +2207,7 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
                     result["email_verified"] = True
                     return True
     else:
-        log.info("no fresh FB code for retry; failing fast so Tor rotates")
+        log.info("no fresh FB code for retry; failing fast so exit rotates")
 
     c_user = _wait_for_c_user(driver, timeout=3.0)
     if c_user:
@@ -1884,7 +2225,8 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
     return True
 
 
-def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]:
+def create_account(config: Config,
+                   chat_id: int | None = None) -> dict[str, Any]:
     email_info = create_email()
     if not email_info:
         return {"status": "failed", "reason": "no_email"}
@@ -1937,6 +2279,15 @@ def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]
         body_low = _visible_text(driver)
         log.info(f"create: post-submit url={cur_url[:120]}")
         log.info(f"create: post-submit body[:400]={body_low[:400]!r}")
+        if _is_human_checkpoint(driver):
+            c_user = _wait_for_c_user(driver, timeout=4.0)
+            if c_user:
+                result["c_user"] = c_user
+            result["status"] = "failed"
+            result["reason"] = "human_checkpoint"
+            result["url"] = cur_url
+            result["email_verified"] = False
+            return result
         if _is_captcha(driver):
             result["status"] = "failed"
             result["reason"] = "captcha_after_submit"
@@ -1977,7 +2328,8 @@ def create_account(config: Config, chat_id: int | None = None) -> dict[str, Any]
         return result
     except Exception as exc:
         result["status"] = "failed"
-        result["reason"] = f"exception: {type(exc).__name__}: {str(exc)[:80]}"
+        result["reason"] = (f"exception: {type(exc).__name__}: "
+                            f"{str(exc)[:80]}")
         return result
     finally:
         log.info(f"create: done {email_info['address']} "
@@ -2045,22 +2397,28 @@ def _fmt(r: dict) -> str:
     prov = esc(r.get("email_provider", "?"))
     cu = str(r.get("c_user", "") or "")
     ev = r.get("email_verified")
+    reason = str(r.get("reason", "") or "")
     if st == "created":
         line = f"  ✅ <code>{email}</code> / pw <code>{esc(pw)}...</code>"
         if ev is True:
             line += " ✓ verified"
         elif ev is False:
-            line += " ⚠️ unverified"
+            tag = " ⚠️ unverified"
+            if "human" in reason or "checkpoint" in reason:
+                tag += " ⛔ checkpoint"
+            line += tag
         if cu:
             line += f" / c_user <code>{esc(cu)}</code>"
     elif st == "pending":
-        reason = esc(r.get("reason", "?"))
-        line = (f"  ⏳ <code>{email}</code> / pw <code>{esc(pw)}...</code> "
-                f"({reason})")
+        line = (f"  ⏳ <code>{email}</code> / pw "
+                f"<code>{esc(pw)}...</code> ({esc(reason)})")
         if cu:
             line += f" / c_user <code>{esc(cu)}</code>"
     else:
-        return f"  ❌ {esc(r.get('reason', 'unknown'))}"
+        reason_disp = esc(reason or "unknown")
+        if "human" in reason or "checkpoint" in reason:
+            reason_disp += " ⛔"
+        return f"  ❌ {reason_disp}"
     if epw:
         line += f"\n     inbox pw <code>{esc(epw[:10])}...</code> ({prov})"
     else:
@@ -2076,7 +2434,7 @@ async def _final(job: Job) -> None:
              f"⏳ pending: <b>{job.pending}</b>",
              f"❌ failed: <b>{job.failed}</b>"]
     if job.rotations:
-        lines.append(f"🔄 Tor rotations: <b>{job.rotations}</b>")
+        lines.append(f"🔄 rotations: <b>{job.rotations}</b>")
     if job.results:
         lines += ["", "<b>samples (first 5):</b>"]
         for r in job.results[:5]:
@@ -2100,9 +2458,14 @@ async def _notify(chat_id: int | None, text: str) -> None:
 
 async def _run_job(job: Job, n: int, config: Config) -> None:
     loop = asyncio.get_running_loop()
-    ip_start = await asyncio.to_thread(_get_tor_ip, config.tor_port)
-    log.info(f"[BATCH] starting {n}, IP={ip_start}")
-    await _notify(job.chat_id, f"🌐 batch IP: <code>{esc(ip_start)}</code>")
+    ip_start = await asyncio.to_thread(_get_current_exit_ip)
+    mode_str = config.proxy_mode
+    log.info(f"[BATCH] starting {n}, mode={mode_str}, IP={ip_start}")
+    await _notify(
+        job.chat_id,
+        f"🌐 batch mode: <code>{esc(mode_str)}</code>\n"
+        f"exit IP: <code>{esc(ip_start)}</code>"
+    )
     consecutive_bad = 0
     with ThreadPoolExecutor(max_workers=min(n, DEFAULT_PARALLEL)) as pool:
         futures = [loop.run_in_executor(pool, create_account, config,
@@ -2123,29 +2486,37 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
             job.completed += 1
             job.results.append(result)
             st = result.get("status")
+            ev = result.get("email_verified")
+            reason = str(result.get("reason", "") or "")
             if st == "created":
                 job.succeeded += 1
-                consecutive_bad = 0
+            elif st == "pending":
+                job.pending += 1
             else:
-                if st == "pending":
-                    job.pending += 1
-                else:
-                    job.failed += 1
+                job.failed += 1
+
+            bad_for_rotation = (
+                st != "created"
+                or ev is False
+                or "human" in reason
+                or "checkpoint" in reason
+            )
+            if bad_for_rotation:
                 consecutive_bad += 1
+            else:
+                consecutive_bad = 0
             await _edit(job)
             if consecutive_bad >= config.auto_rotate_after:
-                log.info(f"[ROTATE] {consecutive_bad} consecutive bad "
-                         f"outcomes — rotating Tor circuit")
+                log.info(f"[ROTATE] {consecutive_bad} bad — rotating exit")
                 ok, msg, new_ip = await asyncio.to_thread(
-                    rotate_tor_circuit,
-                    config.tor_control_port, config.tor_port,
+                    _rotate_current_exit, config,
                 )
                 log.info(f"[ROTATE] {msg} (new_ip={new_ip})")
                 if ok:
                     job.rotations += 1
                     await _notify(
                         job.chat_id,
-                        f"🔄 Tor rotation #{job.rotations}: {esc(msg)}"
+                        f"🔄 rotation #{job.rotations}: {esc(msg)}"
                     )
                     log.info(f"[ROTATE] pausing "
                              f"{POST_ROTATION_PAUSE_SEC}s")
@@ -2154,9 +2525,7 @@ async def _run_job(job: Job, n: int, config: Config) -> None:
                     log.warning(f"[ROTATE] failed: {msg}")
                     await _notify(
                         job.chat_id,
-                        f"⚠️ Tor rotation failed: {esc(msg)}\n"
-                        f"Enable ControlPort 9151 + CookieAuthentication 0 "
-                        f"in torrc-defaults, restart Tor.\n"
+                        f"⚠️ rotation failed: {esc(msg)}\n"
                         f"Pausing 45s..."
                     )
                     await asyncio.sleep(45.0)
@@ -2193,21 +2562,29 @@ HELP = (
     "<code>/status</code> — current job\n"
     "<code>/stop</code> — cancel\n"
     "<code>/config</code> — show config\n"
-    "<code>/testtor</code> — tor + exit IP + control port\n"
-    "<code>/rotatetor</code> — force new Tor circuit (new IP)\n"
-    "<code>/settor N</code> — tor SOCKS port (default 9050)\n"
-    "<code>/setcontrolport N</code> — tor ControlPort (default 9151)\n"
-    "<code>/setrotate N</code> — rotate after N consecutive bad (default 2)\n"
-    "<code>/setfirefox PATH</code> — firefox binary\n"
-    "<code>/setheadless on|off|auto</code>\n"
-    "<code>/code EMAIL CODE</code> — set verification code manually\n"
     "<code>/help</code> — this message\n"
     "\n"
-    "<b>Code handling:</b>\n"
-    "• Facebook-only filter + zip 94025 excluded\n"
-    "• Verifies field value; fallback to send_keys\n"
-    "• Dismisses error modal; clicks \"I didn't get the code?\"\n"
-    "• Auto-rotates Tor after consecutive failures"
+    "<b>Exit rotation:</b>\n"
+    "<code>/rotate</code> — force new exit (Tor circuit or next proxy)\n"
+    "<code>/setrotate N</code> — auto-rotate after N bad (default 1)\n"
+    "\n"
+    "<b>Tor:</b>\n"
+    "<code>/testtor</code> — tor + exit IP + control port\n"
+    "<code>/settor N</code> — tor SOCKS port\n"
+    "<code>/setcontrolport N</code> — tor ControlPort\n"
+    "\n"
+    "<b>Proxies:</b>\n"
+    "• send a .txt file as Document → auto-loaded\n"
+    "• <code>/pool</code> — show pool state\n"
+    "• <code>/testproxy 3</code> — verify first 3\n"
+    "• <code>/setproxymode tor|socks5|http</code>\n"
+    "• <code>/clearproxies</code> — empty pool\n"
+    "• <code>/proxyfile PATH</code> — load from local disk\n"
+    "\n"
+    "<b>Other:</b>\n"
+    "<code>/setfirefox PATH</code> — firefox binary\n"
+    "<code>/setheadless on|off|auto</code>\n"
+    "<code>/code EMAIL CODE</code> — set verification code manually"
 )
 
 
@@ -2225,6 +2602,9 @@ async def cmd_help(m: Message):
 async def cmd_config(m: Message):
     await m.answer(
         f"⚙️ <b>config</b>\n\n"
+        f"• proxy mode: <code>{_config.proxy_mode}</code>\n"
+        f"• proxy pool: <code>{_proxy_pool.size()}</code> "
+        f"(<code>{_proxy_pool.usable()}</code> usable)\n"
         f"• tor SOCKS port: <code>{_config.tor_port}</code>\n"
         f"• tor ControlPort: <code>{_config.tor_control_port}</code>\n"
         f"• firefox: <code>{esc(_config.firefox_binary or 'auto')}</code>\n"
@@ -2327,27 +2707,147 @@ async def cmd_testtor(m: Message):
                    parse_mode=ParseMode.HTML)
 
 
-@router.message(Command("rotatetor"))
-async def cmd_rotatetor(m: Message):
+@router.message(Command("rotate"))
+async def cmd_rotate(m: Message):
     if _active_job is not None:
         await m.answer("⏳ job running. <code>/stop</code> first.",
                        parse_mode=ParseMode.HTML)
         return
-    await m.answer("🔄 rotating Tor circuit...")
+    await m.answer(f"🔄 rotating exit (mode={_config.proxy_mode})...")
     ok, msg, new_ip = await asyncio.to_thread(
-        rotate_tor_circuit, _config.tor_control_port, _config.tor_port,
+        _rotate_current_exit, _config,
     )
     if ok:
         await m.answer(
             f"✅ {esc(msg)}\nnew IP: <code>{esc(new_ip)}</code>",
             parse_mode=ParseMode.HTML)
     else:
+        await m.answer(f"❌ rotation failed: {esc(msg)}",
+                       parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("rotatetor"))
+async def cmd_rotatetor(m: Message):
+    """Alias for /rotate (backwards compat)."""
+    await cmd_rotate(m)
+
+
+@router.message(Command("proxyfile"))
+async def cmd_proxyfile(m: Message):
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2:
         await m.answer(
-            f"❌ rotation failed: {esc(msg)}\n\n"
-            f"Enable ControlPort in torrc-defaults:\n"
-            f"<code>ControlPort 9151</code>\n"
-            f"<code>CookieAuthentication 0</code>",
+            f"usage: <code>/proxyfile C:\\path\\to\\proxies.txt</code>\n"
+            f"current: <code>{esc(_config.proxy_file or 'not set')}</code>\n"
+            f"mode: <code>{_config.proxy_mode}</code>\n"
+            f"loaded: <b>{_proxy_pool.size()}</b> "
+            f"({_proxy_pool.usable()} usable)",
             parse_mode=ParseMode.HTML)
+        return
+    path = Path(parts[1].strip())
+    if not path.is_file():
+        await m.answer(f"not a file: <code>{esc(path)}</code>",
+                       parse_mode=ParseMode.HTML)
+        return
+    proxies = load_proxies_from_file(path)
+    if not proxies:
+        await m.answer("no proxies parsed from that file",
+                       parse_mode=ParseMode.HTML)
+        return
+    was_empty = _proxy_pool.size() == 0
+    _proxy_pool.load(proxies)
+    _config.proxy_file = str(path)
+    auto_msg = ""
+    if was_empty:
+        _config.proxy_mode = proxies[0].scheme
+        auto_msg = (f"\n🔄 auto-switched mode to "
+                    f"<code>{_config.proxy_mode}</code>")
+    socks5_n = sum(1 for p in proxies if p.scheme == "socks5")
+    http_n = sum(1 for p in proxies if p.scheme == "http")
+    auth_n = sum(1 for p in proxies if p.has_auth)
+    await m.answer(
+        f"✅ loaded <b>{len(proxies)}</b> proxies\n"
+        f"• socks5: <code>{socks5_n}</code>, "
+        f"http: <code>{http_n}</code>\n"
+        f"• with auth: <code>{auth_n}</code>{auto_msg}",
+        parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("setproxymode"))
+async def cmd_setproxymode(m: Message):
+    parts = (m.text or "").split()
+    if len(parts) < 2 or parts[1].lower() not in ("tor", "socks5", "http"):
+        await m.answer(
+            "usage: <code>/setproxymode tor|socks5|http</code>\n"
+            f"current: <code>{_config.proxy_mode}</code>",
+            parse_mode=ParseMode.HTML)
+        return
+    _config.proxy_mode = parts[1].lower()
+    extra = ""
+    if _config.proxy_mode != "tor" and _proxy_pool.size() == 0:
+        extra = ("\n⚠️ pool is empty — send proxies.txt as Document "
+                 "or use <code>/proxyfile</code>")
+    await m.answer(f"proxy mode → <code>{_config.proxy_mode}</code>{extra}",
+                   parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("pool"))
+async def cmd_pool(m: Message):
+    n = _proxy_pool.size()
+    if n == 0:
+        await m.answer("pool empty — send proxies.txt as Document",
+                       parse_mode=ParseMode.HTML)
+        return
+    cur = _proxy_pool.current()
+    cur_str = esc(cur.short()) if cur else "<i>none yet</i>"
+    await m.answer(
+        f"📦 <b>proxy pool</b>\n\n"
+        f"• total: <code>{n}</code>\n"
+        f"• usable: <code>{_proxy_pool.usable()}</code>\n"
+        f"• burned: <code>{n - _proxy_pool.usable()}</code>\n"
+        f"• mode: <code>{_config.proxy_mode}</code>\n"
+        f"• current: <code>{cur_str}</code>\n"
+        f"• source: <code>{esc(_config.proxy_file or 'n/a')}</code>",
+        parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("clearproxies"))
+async def cmd_clearproxies(m: Message):
+    if _proxy_pool.size() == 0:
+        await m.answer("pool already empty")
+        return
+    n = _proxy_pool.size()
+    _proxy_pool.load([])
+    _config.proxy_file = None
+    if _config.proxy_mode != "tor":
+        _config.proxy_mode = "tor"
+    await m.answer(f"🗑 cleared <b>{n}</b> proxies, mode → tor",
+                   parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("testproxy"))
+async def cmd_testproxy(m: Message):
+    if _proxy_pool.size() == 0:
+        await m.answer("no proxies loaded — send proxies.txt as Document",
+                       parse_mode=ParseMode.HTML)
+        return
+    parts = (m.text or "").split()
+    limit = 5
+    if len(parts) > 1:
+        try:
+            limit = max(1, min(20, int(parts[1])))
+        except ValueError:
+            pass
+    await m.answer(f"🔍 testing first {limit} proxies...")
+    proxies = _proxy_pool.first_n(limit)
+    lines = []
+    for p in proxies:
+        ok, info = await asyncio.to_thread(_test_proxy, p)
+        if ok:
+            lines.append(f"✅ {esc(p.short())} → {esc(info[:60])}")
+        else:
+            lines.append(f"❌ {esc(p.short())} → {esc(info[:60])}")
+    await m.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 @router.message(Command("status"))
@@ -2380,7 +2880,8 @@ async def cmd_create(m: Message):
     parts = (m.text or "").split()
     if len(parts) < 2:
         await m.answer(
-            f"usage: <code>/create N</code> (1..{MAX_ACCOUNTS_PER_COMMAND})",
+            f"usage: <code>/create N</code> "
+            f"(1..{MAX_ACCOUNTS_PER_COMMAND})",
             parse_mode=ParseMode.HTML)
         return
     try:
@@ -2391,15 +2892,13 @@ async def cmd_create(m: Message):
     if not 1 <= n <= MAX_ACCOUNTS_PER_COMMAND:
         await m.answer(f"N must be 1..{MAX_ACCOUNTS_PER_COMMAND}")
         return
-    try:
-        await asyncio.to_thread(_tor_port_check, _config.tor_port)
-    except OSError as exc:
-        await m.answer(
-            f"❌ tor port <code>{_config.tor_port}</code>: {esc(exc)}",
-            parse_mode=ParseMode.HTML)
+    err = await asyncio.to_thread(_preflight_check, _config)
+    if err:
+        await m.answer(err, parse_mode=ParseMode.HTML)
         return
     st = await m.answer(
-        f"🚀 creating <b>{n}</b> account(s)...",
+        f"🚀 creating <b>{n}</b> account(s)...\n"
+        f"mode: <code>{esc(_config.proxy_mode)}</code>",
         parse_mode=ParseMode.HTML)
     _ACTIVE_CHAT_ID = m.chat.id
     job = Job(chat_id=m.chat.id, total=n, status_message=st)
@@ -2434,6 +2933,100 @@ async def cmd_code(m: Message):
     slot["event"].set()
     await m.answer(f"✅ code set for <code>{esc(email)}</code>",
                    parse_mode=ParseMode.HTML)
+
+
+@router.message(F.document)
+async def on_document(m: Message):
+    doc = m.document
+    if doc is None:
+        return
+    fname = doc.file_name or "proxies.txt"
+    status = await m.answer(
+        f"📥 downloading <code>{esc(fname)}</code>...",
+        parse_mode=ParseMode.HTML,
+    )
+    tmp = (Path(tempfile.gettempdir())
+           / f"proxies_{m.chat.id}_{int(time.time())}.txt")
+    try:
+        try:
+            await m.bot.download(doc.file_id, destination=tmp)
+        except Exception as exc:
+            await status.edit_text(f"❌ download failed: {esc(exc)}")
+            return
+        try:
+            text = tmp.read_text(encoding="utf-8", errors="ignore")
+        except Exception as exc:
+            await status.edit_text(f"❌ read failed: {esc(exc)}")
+            return
+
+        proxies: list[Proxy] = []
+        bad_lines = 0
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            p = _parse_proxy_line(stripped)
+            if p:
+                proxies.append(p)
+            else:
+                bad_lines += 1
+
+        if not proxies:
+            await status.edit_text(
+                f"❌ no proxies parsed from <code>{esc(fname)}</code>\n\n"
+                f"Supported formats:\n"
+                f"<code>host:port</code>\n"
+                f"<code>host:port:user:pass</code>\n"
+                f"<code>socks5://user:pass@host:port</code>\n"
+                f"<code>http://user:pass@host:port</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        was_empty = _proxy_pool.size() == 0
+        _proxy_pool.load(proxies)
+        _config.proxy_file = f"telegram:{fname}"
+        auto_msg = ""
+        if was_empty:
+            _config.proxy_mode = proxies[0].scheme
+            auto_msg = (f"\n🔄 auto-switched mode to "
+                        f"<code>{_config.proxy_mode}</code>")
+
+        socks5_n = sum(1 for p in proxies if p.scheme == "socks5")
+        http_n = sum(1 for p in proxies if p.scheme == "http")
+        auth_n = sum(1 for p in proxies if p.has_auth)
+        samples = "\n".join(
+            f"  <code>{esc(p.short())}</code>" for p in proxies[:3]
+        )
+        more = (f"\n  ... and {len(proxies) - 3} more"
+                if len(proxies) > 3 else "")
+
+        lines = [
+            f"✅ <b>loaded {len(proxies)} proxies</b>",
+            "",
+            f"• socks5: <code>{socks5_n}</code>   "
+            f"http: <code>{http_n}</code>",
+            f"• with auth: <code>{auth_n}</code>",
+        ]
+        if bad_lines:
+            lines.append(f"• skipped: <code>{bad_lines}</code> line(s)")
+        lines += ["", "<b>samples:</b>", samples + more]
+        if auto_msg:
+            lines.append(auto_msg)
+        lines += [
+            "",
+            "👉 <code>/testproxy 3</code> — verify connectivity",
+            "👉 <code>/create 3</code> — start",
+        ]
+        await status.edit_text("\n".join(lines),
+                               parse_mode=ParseMode.HTML)
+        log.info(f"proxy file loaded via telegram: "
+                 f"{fname} → {len(proxies)} proxies")
+    finally:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
 
 
 @router.message(F.text)
@@ -2471,9 +3064,10 @@ async def main() -> int:
     dp.message.outer_middleware(
         OperatorMW(os.environ.get("OPERATOR_CHAT_ID")))
     dp.include_router(router)
-    log.info("fb_creator_bot starting | tor=%s | control=%s | headless=%s",
-             _config.tor_port, _config.tor_control_port,
-             _config.headless)
+    log.info("fb_creator_bot starting | mode=%s | tor=%s | control=%s | "
+             "headless=%s",
+             _config.proxy_mode, _config.tor_port,
+             _config.tor_control_port, _config.headless)
     await dp.start_polling(bot)
     return 0
 
