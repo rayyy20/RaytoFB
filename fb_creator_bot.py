@@ -11,15 +11,15 @@ Run (PowerShell):
     python fb_creator_bot.py
 
 Proxy usage:
-    Send proxies.txt as Document in Telegram → auto-loaded, mode auto-switched
+    Send proxies.txt as Document → auto-loaded, mode auto-switched
     /pool · /testproxy N · /setproxymode socks5|http|tor · /clearproxies
     /rotate — rotate current exit (Tor circuit or next proxy)
 
 Proxy file format (one per line, # comments):
-    host:port
-    host:port:user:pass
-    socks5://user:pass@host:port
-    http://user:pass@host:port
+    host:port                      → HTTP (default for bare lines)
+    host:port:user:pass            → HTTP with auth
+    socks5://user:pass@host:port   → SOCKS5
+    http://user:pass@host:port     → HTTP
 """
 import asyncio
 import hashlib
@@ -80,7 +80,7 @@ class Config:
     firefox_binary: str | None = None
     headless: bool = True
     auto_rotate_after: int = 1
-    proxy_mode: str = "tor"          # tor | socks5 | http
+    proxy_mode: str = "tor"
     proxy_file: str | None = None
 
     def detect_headless(self) -> None:
@@ -144,7 +144,7 @@ class Proxy:
     port: int
     username: str = ""
     password: str = ""
-    scheme: str = "socks5"
+    scheme: str = "http"
 
     @property
     def has_auth(self) -> bool:
@@ -197,16 +197,17 @@ def _parse_proxy_line(line: str) -> Proxy | None:
             return Proxy(host, int(port_s), user, pw, scheme)
         except ValueError:
             return None
+
     parts = line.split(":")
     if len(parts) == 2:
         try:
-            return Proxy(parts[0], int(parts[1]), scheme="socks5")
+            return Proxy(parts[0], int(parts[1]), scheme="http")
         except ValueError:
             return None
     if len(parts) == 4:
         try:
             return Proxy(parts[0], int(parts[1]), parts[2], parts[3],
-                         scheme="socks5")
+                         scheme="http")
         except ValueError:
             return None
     return None
@@ -283,40 +284,71 @@ _proxy_pool = ProxyPool()
 
 
 def _get_exit_ip_via_proxy(proxy: Proxy, timeout: float = 10.0) -> str:
-    try:
-        cmd = ["curl", "-sS", "--max-time", str(int(timeout))]
-        cmd += proxy.curl_args()
-        cmd.append("https://ipinfo.io/json")
-        r = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout + 5)
-        if r.returncode == 0:
-            data = json.loads(r.stdout)
-            return str(data.get("ip", "?"))
-    except Exception as exc:
-        log.debug(f"ip check failed via {proxy.short()}: {exc}")
+    """Try http:// then https:// — HTTP CONNECT for HTTPS is often blocked
+    on free proxies."""
+    targets = ["http://ipinfo.io/json", "https://ipinfo.io/json"]
+    for target in targets:
+        try:
+            cmd = ["curl", "-sS", "--max-time", str(int(timeout))]
+            cmd += proxy.curl_args()
+            cmd.append(target)
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=timeout + 5)
+            if r.returncode == 0:
+                data = json.loads(r.stdout)
+                ip = data.get("ip")
+                if ip:
+                    return str(ip)
+        except Exception:
+            continue
     return "?"
 
 
 def _test_proxy(proxy: Proxy) -> tuple[bool, str]:
-    try:
-        cmd = ["curl", "-sS", "--max-time", "15"]
-        cmd += proxy.curl_args()
-        cmd.append("https://ipinfo.io/json")
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-        if r.returncode != 0:
-            return (False, f"curl: {r.stderr.strip()[:120]}")
-        data = json.loads(r.stdout)
-        ip = data.get("ip", "?")
-        country = data.get("country", "?")
-        city = data.get("city", "?")
-        org = data.get("org", "?")[:40]
-        return (True, f"{ip} ({city}, {country}) — {org}")
-    except subprocess.TimeoutExpired:
-        return (False, "timeout")
-    except json.JSONDecodeError:
-        return (False, "non-json response")
-    except Exception as exc:
-        return (False, str(exc)[:100])
+    """Try both schemes (http/socks5) and both target protocols.
+    Auto-detect the correct scheme and update the proxy in place."""
+    other = "socks5" if proxy.scheme == "http" else "http"
+    schemes_to_try = [proxy.scheme, other]
+    targets = ["http://ipinfo.io/json", "https://ipinfo.io/json"]
+
+    last_err = "no response"
+    for scheme in schemes_to_try:
+        test_proxy = Proxy(proxy.host, proxy.port, proxy.username,
+                           proxy.password, scheme)
+        for target in targets:
+            try:
+                cmd = ["curl", "-sS", "--max-time", "12"]
+                cmd += test_proxy.curl_args()
+                cmd.append(target)
+                r = subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=16)
+                if r.returncode != 0:
+                    err = r.stderr.strip()[:80]
+                    last_err = f"[{scheme}] curl({r.returncode}): {err}"
+                    continue
+                data = json.loads(r.stdout)
+                ip = data.get("ip", "?")
+                country = data.get("country", "?")
+                city = data.get("city", "?")
+                org = (data.get("org", "?") or "?")[:40]
+                if scheme != proxy.scheme:
+                    proxy.scheme = scheme
+                    log.info(f"scheme auto-detected: "
+                             f"{proxy.short()} → {scheme}")
+                via = "http" if target.startswith("http://") else "https"
+                return (True, f"[{scheme}] {ip} ({city}, {country}) "
+                              f"{org} · {via}")
+            except subprocess.TimeoutExpired:
+                last_err = f"[{scheme}] timeout"
+                continue
+            except json.JSONDecodeError:
+                last_err = f"[{scheme}] non-json: {r.stdout[:60]}"
+                continue
+            except Exception as exc:
+                last_err = f"[{scheme}] {str(exc)[:80]}"
+                continue
+
+    return (False, last_err)
 
 
 # ==========================================================================
@@ -1016,7 +1048,6 @@ def _get_current_exit_ip() -> str:
 
 
 def _preflight_check(config: Config) -> str | None:
-    """Return error string if not ready, else None."""
     if config.proxy_mode == "tor":
         try:
             _tor_port_check(config.tor_port)
@@ -2576,7 +2607,7 @@ HELP = (
     "<b>Proxies:</b>\n"
     "• send a .txt file as Document → auto-loaded\n"
     "• <code>/pool</code> — show pool state\n"
-    "• <code>/testproxy 3</code> — verify first 3\n"
+    "• <code>/testproxy 3</code> — verify first 3 (auto-detects scheme)\n"
     "• <code>/setproxymode tor|socks5|http</code>\n"
     "• <code>/clearproxies</code> — empty pool\n"
     "• <code>/proxyfile PATH</code> — load from local disk\n"
@@ -2728,7 +2759,6 @@ async def cmd_rotate(m: Message):
 
 @router.message(Command("rotatetor"))
 async def cmd_rotatetor(m: Message):
-    """Alias for /rotate (backwards compat)."""
     await cmd_rotate(m)
 
 
@@ -2838,15 +2868,16 @@ async def cmd_testproxy(m: Message):
             limit = max(1, min(20, int(parts[1])))
         except ValueError:
             pass
-    await m.answer(f"🔍 testing first {limit} proxies...")
+    await m.answer(f"🔍 testing first {limit} proxies "
+                   f"(auto-detecting scheme)...")
     proxies = _proxy_pool.first_n(limit)
     lines = []
     for p in proxies:
         ok, info = await asyncio.to_thread(_test_proxy, p)
         if ok:
-            lines.append(f"✅ {esc(p.short())} → {esc(info[:60])}")
+            lines.append(f"✅ {esc(p.short())} → {esc(info[:70])}")
         else:
-            lines.append(f"❌ {esc(p.short())} → {esc(info[:60])}")
+            lines.append(f"❌ {esc(p.short())} → {esc(info[:70])}")
     await m.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
@@ -2975,8 +3006,8 @@ async def on_document(m: Message):
             await status.edit_text(
                 f"❌ no proxies parsed from <code>{esc(fname)}</code>\n\n"
                 f"Supported formats:\n"
-                f"<code>host:port</code>\n"
-                f"<code>host:port:user:pass</code>\n"
+                f"<code>host:port</code>  (HTTP)\n"
+                f"<code>host:port:user:pass</code>  (HTTP)\n"
                 f"<code>socks5://user:pass@host:port</code>\n"
                 f"<code>http://user:pass@host:port</code>",
                 parse_mode=ParseMode.HTML,
@@ -3015,7 +3046,7 @@ async def on_document(m: Message):
             lines.append(auto_msg)
         lines += [
             "",
-            "👉 <code>/testproxy 3</code> — verify connectivity",
+            "👉 <code>/testproxy 3</code> — verify (auto-detects scheme)",
             "👉 <code>/create 3</code> — start",
         ]
         await status.edit_text("\n".join(lines),
