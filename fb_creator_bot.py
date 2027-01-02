@@ -2,14 +2,16 @@
 """
 fb_creator_bot.py — Telegram bot for creating Facebook/Meta accounts.
 
-Fixes in this version:
-    * Strict Facebook-only message filter (ignores Neverla welcome/test mail)
-    * Robust code extractor: strips HTML, normalizes spaced digits (1 2 3 4 5),
-      ignores URLs/emails/dates/times, explicitly excludes Facebook's zip 94025
-    * Dismisses "Confirmation Error" modal before retrying; waits for input
-    * No blind retry with footer/wrong numbers; retries only on fresh FB mail
-    * Rotates Tor after ANY consecutive failures (not just fb_rejected)
-    * Default rotate threshold = 2 accounts
+Features:
+    * Shadow DOM + React form filling (Meta signup form)
+    * Custom comboboxes (Birthday Month/Day/Year + Gender)
+    * Strict Facebook-only email filter + robust code extractor
+      (excludes footer 94025, URLs, dates, times, spaced-digit normalization)
+    * Raw FB message debug log (from/subj/ts/body)
+    * Value verification after fill + ActionChains fallback
+    * "I didn't get the code?" click + fresh code retry on rejection
+    * Tor rotation after any consecutive failure (ControlPort/NEWNYM)
+    * HTML-safe Telegram messages
 
 Tor rotation setup (needed to escape IP-burn):
     Add to <tor-browser>/Browser/TorBrowser/Tor/torrc-defaults:
@@ -43,6 +45,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -52,6 +55,7 @@ from aiogram.types import Message
 
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.firefox.options import Options as FirefoxOptions
 
 
@@ -283,7 +287,6 @@ def create_email() -> dict[str, str] | None:
 # ==========================================================================
 
 def _is_facebook_message(msg: dict) -> bool:
-    """Strict: only messages from Facebook/Meta."""
     sender_parts: list[str] = []
     for k in ("from", "sender", "from_address", "replyTo", "address",
               "mail_from", "from_name"):
@@ -300,10 +303,8 @@ def _is_facebook_message(msg: dict) -> bool:
                ("facebookmail.com", "facebook.com", "meta.com",
                 "facebook", "meta")):
             return True
-        # If sender exists and is not facebook/meta -> reject (e.g. neverla)
         return False
 
-    # Fallback when sender field is missing
     subj = str(msg.get("subject", "") or "").lower()
     if any(p in subj for p in ("facebook", "meta", "confirmation code",
                                "security code", "confirm your account")):
@@ -318,33 +319,27 @@ def _extract_code_from_text(text: str) -> str | None:
     if not text:
         return None
 
-    # Unescape and strip HTML/CSS/JS
     text = html.unescape(text)
     text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
     text = re.sub(r"<script[\s\S]*?</script>", " ", text, flags=re.I)
     text = re.sub(r"<[^>]+>", " ", text)
 
-    # Strip URLs, emails, dates, times
     text = re.sub(r"https?://\S+", " ", text)
     text = re.sub(
         r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", " ", text)
     text = re.sub(r"\b\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4}\b", " ", text)
     text = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", text)
-
-    # Strip long digit runs (>= 7 digits: IDs, tracking, phone)
     text = re.sub(r"\b\d{7,}\b", " ", text)
 
-    # Normalize spaced/hyphenated single-digit codes: "1 2 3 4 5" -> "12345"
+    # Normalize spaced single-digit codes: "1 2 3 4 5" -> "12345"
     text = re.sub(
         r"(?<!\d)(?:\d[\s\-]){3,}\d(?!\d)",
         lambda m: re.sub(r"[\s\-]+", "", m.group(0)),
         text,
     )
-
-    # Normalize whitespace
     text = re.sub(r"[\s\u00A0]+", " ", text)
 
-    # Remove known non-code numbers / footer addresses
+    # Drop addresses/footer zip
     text = re.sub(r"(?:menlo\s+park|willow\s+road)[^\d]{0,20}\d{5}",
                   " ", text, flags=re.I)
     text = re.sub(r"\b94025\b", " ", text)
@@ -361,7 +356,6 @@ def _extract_code_from_text(text: str) -> str | None:
             return None
         return c
 
-    # Priority 1: "code ... 12345" / "code: 12345" / "code is 12345"
     for m in re.finditer(
         r"(?:code|رمز|pin|verification|confirmation)\s*(?:is|:|-)?\s*([0-9]{4,6})\b",
         text, re.I
@@ -370,7 +364,6 @@ def _extract_code_from_text(text: str) -> str | None:
         if c:
             return c
 
-    # Priority 2: "enter ... 12345" / "5-digit code 12345"
     for m in re.finditer(
         r"(?:enter|use|type|digits?)\s*(?:the\s*)?(?:5|6)?\s*(?:-\s*)?"
         r"(?:digit\s*)?(?:code\s*)?[:#-]?\s*([0-9]{5,6})\b",
@@ -380,14 +373,12 @@ def _extract_code_from_text(text: str) -> str | None:
         if c:
             return c
 
-    # Priority 3: standalone 5/6-digit number
     candidates: list[tuple[int, str]] = []
     for m in re.finditer(r"(?<!\d)(\d{5,6})(?!\d)", text):
         c = clean(m.group(1))
         if c:
             candidates.append((m.start(), c))
     if candidates:
-        # Prefer 5-digit (FB confirmemail uses 5-digit), then earliest in text
         candidates.sort(key=lambda x: (0 if len(x[1]) == 5 else 1, x[0]))
         return candidates[0][1]
 
@@ -412,6 +403,29 @@ def _message_fingerprint(msg: Any) -> str:
         return "str:" + hashlib.sha1(
             msg[:500].encode("utf-8", errors="ignore")).hexdigest()[:16]
     return "unknown"
+
+
+def _message_timestamp(msg: dict) -> float:
+    for key in ("date", "createdAt", "created_at", "receivedAt",
+                "received_at", "internalDate", "timestamp", "time"):
+        v = msg.get(key)
+        if v is None:
+            continue
+        if isinstance(v, (int, float)):
+            return float(v) / 1000 if v > 1e12 else float(v)
+        if isinstance(v, str):
+            for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ",
+                        "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    return datetime.strptime(v, fmt).timestamp()
+                except ValueError:
+                    continue
+            try:
+                return datetime.fromisoformat(
+                    v.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                pass
+    return 0.0
 
 
 def _walk_json_strings(obj: Any) -> list[str]:
@@ -462,6 +476,12 @@ def _neverla_fetch_messages(addr: str, timeout: float) -> list[dict]:
 
 
 def _extract_code_from_message(msg: dict) -> str | None:
+    for key in ("subject", "text", "body", "html"):
+        v = msg.get(key)
+        if isinstance(v, str) and v:
+            c = _extract_code_from_text(v)
+            if c:
+                return c
     parts = []
     for key in ("subject", "body", "text", "html", "content",
                 "snippet", "preview", "message"):
@@ -470,13 +490,6 @@ def _extract_code_from_message(msg: dict) -> str | None:
             parts.append(v)
     if not parts:
         return None
-    # Try each field separately first (prefer subject/plain text over HTML)
-    for key in ("subject", "text", "body", "html"):
-        v = msg.get(key)
-        if isinstance(v, str) and v:
-            c = _extract_code_from_text(v)
-            if c:
-                return c
     return _extract_code_from_text("\n".join(parts))
 
 
@@ -570,8 +583,26 @@ def _fetch_code_neverla(info: dict[str, str], before: set[str],
 
     new_fb = [m for m in fb_msgs if _message_fingerprint(m) not in before]
     old_fb = [m for m in fb_msgs if _message_fingerprint(m) in before]
-    ordered = new_fb + old_fb
 
+    new_fb.sort(key=_message_timestamp, reverse=True)
+    old_fb.sort(key=_message_timestamp, reverse=True)
+
+    log.info(f"neverla: {len(new_fb)} new FB, {len(old_fb)} old FB")
+    for i, m in enumerate(new_fb[:3]):
+        subj = str(m.get("subject", ""))[:60]
+        frm = (str(m.get("from", "") or m.get("sender", "") or ""))[:40]
+        ts = _message_timestamp(m)
+        body_snip = ""
+        for k in ("text", "body", "html", "content", "snippet"):
+            v = m.get(k)
+            if isinstance(v, str) and v:
+                body_snip = re.sub(r"<[^>]+>", " ", v)[:200]
+                body_snip = re.sub(r"\s+", " ", body_snip).strip()
+                break
+        log.info(f"  FB#{i}: from={frm!r} subj={subj!r} ts={ts} "
+                 f"body={body_snip!r}")
+
+    ordered = new_fb + old_fb
     for m in ordered:
         code = _extract_code_from_message(m)
         if code and code not in tried:
@@ -975,6 +1006,64 @@ window.__fb.fillCode = function(code) {
     if (!target) return 'no_input';
     window.__fb.setValue(target, code);
     return 'ok:' + window.__fb.info(target).slice(0, 40);
+};
+
+window.__fb.getCodeValue = function() {
+    const inputs = window.__fb.inputs();
+    let target = null;
+    for (const el of inputs) {
+        const info = window.__fb.info(el);
+        if (info.indexOf('code') !== -1 || info.indexOf('رمز') !== -1
+            || el.inputMode === 'numeric' || el.maxLength === 5
+            || el.maxLength === 6) {
+            target = el;
+            break;
+        }
+    }
+    if (!target && inputs.length > 0) target = inputs[0];
+    return target ? (target.value || '') : '';
+};
+
+window.__fb.focusCodeInput = function() {
+    const inputs = window.__fb.inputs();
+    let target = null;
+    for (const el of inputs) {
+        const info = window.__fb.info(el);
+        if (info.indexOf('code') !== -1 || info.indexOf('رمز') !== -1
+            || el.inputMode === 'numeric' || el.maxLength === 5
+            || el.maxLength === 6) {
+            target = el;
+            break;
+        }
+    }
+    if (!target && inputs.length > 0) target = inputs[0];
+    if (!target) return 'no_input';
+    try {
+        const setter = Object.getOwnPropertyDescriptor(
+            HTMLInputElement.prototype, 'value').set;
+        setter.call(target, '');
+        target.dispatchEvent(new Event('input', {bubbles: true}));
+    } catch (e) {}
+    target.focus();
+    return 'ok';
+};
+
+window.__fb.clickDidntGetCode = function() {
+    const buttons = window.__fb.walk('button')
+        .concat(window.__fb.walk('[role="button"]'))
+        .concat(window.__fb.walk('a'));
+    const prefer = ["didn't get", "did not get", "resend", "send again",
+                    "لم تستلم", "أعد إرسال"];
+    for (const el of buttons) {
+        if (!window.__fb.visible(el)) continue;
+        const t = ((el.textContent || '') + ' '
+            + (el.getAttribute('aria-label') || '')).toLowerCase();
+        if (prefer.some(w => t.indexOf(w) !== -1)) {
+            window.__fb.clickReal(el);
+            return 'ok:' + t.slice(0, 40);
+        }
+    }
+    return 'not_found';
 };
 
 window.__fb.clickContinue = function() {
@@ -1602,27 +1691,47 @@ def _dismiss_modal(driver) -> str:
     return str(r or "none")
 
 
+def _fill_code_sendkeys(driver, code: str) -> str:
+    _inject_js(driver)
+    r = _js(driver, "return window.__fb.focusCodeInput()")
+    log.info(f"focusCodeInput: {r}")
+    if not str(r).startswith("ok"):
+        return f"prep_failed:{r}"
+    try:
+        actions = ActionChains(driver)
+        actions.send_keys(code)
+        actions.perform()
+        return "ok_sendkeys"
+    except Exception as exc:
+        return f"sendkeys_error:{exc}"
+
+
 def _fill_code_robust(driver, code: str) -> str:
-    """Dismiss any modal, wait for input, fill code."""
     dm = _dismiss_modal(driver)
     if dm and dm != "no_modal":
         log.info(f"dismiss modal: {dm}")
         time.sleep(0.8)
-    deadline = time.monotonic() + 3.0
-    last = "no_input"
-    while time.monotonic() < deadline:
-        _inject_js(driver)
-        r = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
-        last = str(r)
-        if last.startswith("ok"):
-            return last
-        # If modal appeared again, dismiss and retry
-        dm2 = _js(driver, "return window.__fb.dismissErrorModal()")
-        if dm2 and str(dm2) != "no_modal":
-            time.sleep(0.6)
-        else:
-            time.sleep(0.4)
-    return last
+
+    _inject_js(driver)
+    r1 = _js(driver, "return window.__fb.fillCode(arguments[0])", code)
+    log.info(f"fillCode setValue: {r1}")
+    if str(r1).startswith("ok"):
+        val = _js(driver, "return window.__fb.getCodeValue()") or ""
+        log.info(f"field value after setValue: {val!r} "
+                 f"(expected {code!r})")
+        if str(val) == code:
+            return r1
+        log.info("value mismatch — trying send_keys")
+
+    r2 = _fill_code_sendkeys(driver, code)
+    log.info(f"fillCode send_keys: {r2}")
+    if str(r2).startswith("ok"):
+        val = _js(driver, "return window.__fb.getCodeValue()") or ""
+        log.info(f"field value after send_keys: {val!r}")
+        if str(val) == code:
+            return r2
+
+    return f"both_failed:{r1},{r2}"
 
 
 def _handle_confirm_page(driver, email_info: dict[str, str],
@@ -1692,14 +1801,28 @@ def _handle_confirm_page(driver, email_info: dict[str, str],
     log.info(f"post-reject modal: {dm}")
     time.sleep(1.0)
 
-    # Only retry if a NEW Facebook message/code arrived (not footer numbers)
-    fresh = None
-    for _ in range(2):
-        time.sleep(2.0)
-        fresh = fetch_new_code(email_info, before_snapshot, tried_codes,
-                               timeout=5.0)
-        if fresh:
-            break
+    # Try "I didn't get the code?" — triggers FB to send a fresh code
+    _inject_js(driver)
+    dg = _js(driver, "return window.__fb.clickDidntGetCode()")
+    log.info(f"clickDidntGetCode: {dg}")
+    if str(dg).startswith("ok"):
+        time.sleep(8.0)
+        fresh = None
+        for _ in range(3):
+            fresh = fetch_new_code(email_info, before_snapshot,
+                                   tried_codes, timeout=8.0)
+            if fresh:
+                break
+            time.sleep(3.0)
+    else:
+        fresh = None
+        for _ in range(2):
+            time.sleep(2.0)
+            fresh = fetch_new_code(email_info, before_snapshot,
+                                   tried_codes, timeout=5.0)
+            if fresh:
+                break
+
     if fresh and fresh not in tried_codes:
         tried_codes.add(fresh)
         log.info(f"trying fresh FB code {fresh} (attempt 2/2)")
@@ -2081,10 +2204,10 @@ HELP = (
     "<code>/help</code> — this message\n"
     "\n"
     "<b>Code handling:</b>\n"
-    "• Reads only Facebook/Meta emails (ignores Neverla welcome mail)\n"
-    "• Strips HTML, handles spaced codes, excludes zip 94025\n"
-    "• Dismisses Confirmation Error modal before retry\n"
-    "• Rotates Tor automatically after consecutive failures"
+    "• Facebook-only filter + zip 94025 excluded\n"
+    "• Verifies field value; fallback to send_keys\n"
+    "• Dismisses error modal; clicks \"I didn't get the code?\"\n"
+    "• Auto-rotates Tor after consecutive failures"
 )
 
 
